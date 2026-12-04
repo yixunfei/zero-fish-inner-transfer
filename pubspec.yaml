@@ -1,0 +1,35 @@
+name: zero_fish_inner_transfer
+description: Windows 和 Android 的跨设备本地传输工具
+publish_to: none
+version: 0.1.6+7
+
+environment:
+  sdk: ^3.12.1
+
+dependencies:
+  flutter:
+    sdk: flutter
+  archive: ^4.7.1
+  basic_utils: ^5.8.2
+  code_assets: ^1.2.1
+  crypto: ^3.0.8
+  ffi: ^2.2.0
+  flutter_secure_storage: ^10.3.1
+  hooks: ^2.0.2
+  native_toolchain_c: ^0.19.2
+  path: ^1.9.1
+  path_provider: ^2.1.6
+  pointycastle: ^4.0.0
+  shared_preferences: ^2.5.6
+  shared_preferences_windows: ^2.4.1
+  win32: ^6.4.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - logo.webp
