@@ -227,7 +227,18 @@ class _ConversationTimelineState extends State<ConversationTimeline> {
     crossAxisAlignment: CrossAxisAlignment.start,
     spacing: 5,
     children: [
-      SelectableText(message.message.text),
+      Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Flexible(child: SelectableText(message.message.text)),
+          IconButton(
+            onPressed: () => copyText(context, message.message.text),
+            tooltip: '复制消息',
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.copy_rounded, size: 17),
+          ),
+        ],
+      ),
       if (message.sent)
         Row(
           mainAxisSize: MainAxisSize.min,
@@ -264,13 +275,46 @@ class _ConversationTimelineState extends State<ConversationTimeline> {
         _showTransfer(context, () => OutgoingCard(model: model, job: job)),
   );
 
-  Widget _incoming(BuildContext context, IncomingTransfer job) => _FileMessage(
-    offers: job.items,
-    status: job.ended ? job.failure ?? '查看接收结果' : job.phase,
-    action: () =>
-        _showTransfer(context, () => IncomingCard(model: model, job: job)),
-    preview: job.received.where((item) => item.file != null).firstOrNull?.file,
-  );
+  Widget _incoming(BuildContext context, IncomingTransfer job) {
+    final approval = model.approvals
+        .whereType<ReceiveApproval>()
+        .where((item) => identical(item.job, job))
+        .firstOrNull;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: 8,
+      children: [
+        _FileMessage(
+          offers: job.items,
+          status: job.ended ? job.failure ?? '查看接收结果' : job.phase,
+          action: () => _showTransfer(
+            context,
+            () => IncomingCard(model: model, job: job),
+          ),
+          preview: job.received
+              .where((item) => item.file != null)
+              .firstOrNull
+              ?.file,
+        ),
+        if (approval != null)
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              FilledButton.icon(
+                onPressed: () => model.respond(approval, true),
+                icon: const Icon(Icons.download_done_rounded, size: 18),
+                label: const Text('接收'),
+              ),
+              OutlinedButton(
+                onPressed: () => model.respond(approval, false),
+                child: const Text('拒绝'),
+              ),
+            ],
+          ),
+      ],
+    );
+  }
 
   Widget _recovered(BuildContext context, RecordedIncoming record) {
     final offers = record.offers.any((offer) => offer.kind == ItemKind.file)

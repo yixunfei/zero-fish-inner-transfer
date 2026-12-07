@@ -244,7 +244,8 @@ void main() {
       await finishing.future.timeout(const Duration(seconds: 3));
       final job = await sending.timeout(const Duration(seconds: 3));
       expect(job.resumeNegotiated, isTrue);
-      expect(job.failure, contains('超时'));
+      expect(job.failure, '等待接收回执超时，保存结果待核对');
+      expect(job.needsReceipt, isTrue);
       await ended.future.timeout(const Duration(seconds: 3));
       expect(phone.incoming?.failure, '连接中断');
     } finally {
@@ -321,6 +322,109 @@ void main() {
     expect(target.codes, hasLength(1));
   });
 
+  test('聊天写入占满名额时仍可核验和传输，完成后名额恢复', () async {
+    final target = _Device(
+      '聊天设备',
+      Directory(p.join(sandbox.path, 'chat-slots')),
+    );
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    var count = 0;
+    await target.start(
+      deviceDescription: const DeviceDescription('Android', '手机'),
+      onChat: (_, _) async {
+        if (++count == 2) entered.complete();
+        await release.future;
+      },
+    );
+    addTearDown(target.service.close);
+    await windows.service.pairAt(target.endpoint, TransferCancellation());
+    final id = target.identity.key.fingerprint;
+    Future<void> chat() => windows.service.sendChat(
+      target.endpoint,
+      id,
+      ChatMessage(newJobId(), '聊天'),
+      TransferCancellation(),
+    );
+    final writing = Future.wait([chat(), chat()]);
+    try {
+      await entered.future.timeout(const Duration(seconds: 5));
+      await expectLater(
+        chat(),
+        throwsA(
+          isA<TransferException>().having(
+            (e) => e.message,
+            'message',
+            '对方正在处理其他传输',
+          ),
+        ),
+      );
+      final peer = await windows.service.identifyNearby(
+        target.endpoint,
+        target.service.discoveryId,
+        TransferCancellation(),
+      );
+      expect(peer?.fingerprint, id);
+      expect(
+        (await windows.send(target, [SendItem.text('文件通道')])).failure,
+        isNull,
+      );
+    } finally {
+      release.complete();
+      await writing;
+    }
+    await chat();
+    expect(count, 3);
+  });
+
+  test('群发分别处理登记和结果写入失败，保留实际送达状态', () async {
+    final first = 'a' * 64;
+    final other = 'b' * 64;
+    final delivered = <String>[];
+    final target = _Device(
+      '聊天设备',
+      Directory(p.join(sandbox.path, 'chat-result')),
+    );
+    await target.start(
+      onChat: (_, message) async => delivered.add(message.text),
+    );
+    addTearDown(target.service.close);
+    await windows.service.pairAt(target.endpoint, TransferCancellation());
+    final id = target.identity.key.fingerprint;
+    final history = _SelectiveChatHistory(
+      File(p.join(sandbox.path, 'history.json')),
+      (entry) {
+        if (entry.peer == first || entry.delivered) {
+          throw const FileSystemException('测试写入失败');
+        }
+      },
+    );
+    final lookedUp = <String>[];
+    final controller = ChatController(
+      history: history,
+      service: windows.service,
+      endpointFor: (peer) {
+        lookedUp.add(peer);
+        return peer == id ? target.endpoint : null;
+      },
+      update: () {},
+    );
+    final results = await controller.send({first, id, other}, '一次群发');
+    expect(lookedUp, [id, other]);
+    expect(delivered, ['一次群发']);
+    expect(results.map((r) => r.delivered), [false, true, false]);
+    expect(results[0].failure, contains('未发送'));
+    expect(results[1].failure, contains('已送达，但无法更新'));
+    expect(results[2].failure, contains('离线'));
+    expect(history.forPeer(first), isEmpty);
+    expect(history.forPeer(id).single.delivered, isFalse);
+    await expectLater(
+      controller.send({first}, '保留草稿'),
+      throwsA(isA<TransferException>()),
+    );
+    expect(lookedUp, [id, other]);
+  });
+
   test('群发逐一确认，重新配对后重试并从本机恢复聊天', () async {
     final sentHistory = ChatHistory(
       File(p.join(sandbox.path, 'sent-chat.json')),
@@ -352,6 +456,10 @@ void main() {
       service: windows.service,
       endpointFor: (peer) => endpoints[peer],
       update: () {},
+    );
+    await expectLater(
+      outgoingChat.send({}, '文字'),
+      throwsA(isA<TransferException>()),
     );
     await expectLater(
       windows.service.sendChat(

@@ -31,9 +31,9 @@ class ProfileSecrets {
   final File _androidPointer;
   String? _namespace;
 
-  Future<(String?, String?)> read() async {
+  Future<(String?, Object?)> read() async {
     final String? identity;
-    final String? pairing;
+    final Object? pairing;
     if (Platform.isWindows) {
       final saved = await _readWindows();
       identity = switch (saved[identityRecord]) {
@@ -41,11 +41,7 @@ class ProfileSecrets {
         null => null,
         _ => throw const FormatException('本机设备身份记录无法读取'),
       };
-      pairing = switch (saved[pairingRecord]) {
-        final String value => value,
-        null => null,
-        _ => '',
-      };
+      pairing = saved[pairingRecord];
     } else {
       try {
         final namespace = await _androidPointer.readAsString();

@@ -161,6 +161,72 @@ void main() {
     }
   });
 
+  test('请求弹窗设置重启后保留', () async {
+    final bridge = PlatformBridge();
+    addTearDown(bridge.dispose);
+    final first = await Profile.load(bridge);
+    expect(first.requestPopups, isTrue);
+    await first.setRequestPopups(false);
+    await first.close();
+    final restored = await Profile.load(bridge);
+    try {
+      expect(restored.requestPopups, isFalse);
+    } finally {
+      await restored.close();
+    }
+  });
+
+  testWidgets('新配对申请弹窗可直接确认，也可关闭提醒', (tester) async {
+    final app = await tester.runAsync(() async {
+      return model = await TransferModel.initialize(
+        listInterfaces: () async => [],
+      );
+    });
+    await tester.pumpWidget(MaterialApp(home: ChatWorkspace(model: app!)));
+    await tester.pumpAndSettle();
+    late PairApproval approval;
+    final decision = UserDecision(
+      dismiss: () {
+        app.approvals.remove(approval);
+        app.notifyListeners();
+      },
+    );
+    approval = PairApproval(
+      decision,
+      PeerIdentity('测试手机', 'a' * 64),
+      '12345 23456 34567 45678 56789',
+    );
+    app.approvals.add(approval);
+    app.notifyListeners();
+    await tester.pumpAndSettle();
+    expect(find.text('收到待确认请求'), findsOneWidget);
+    expect(find.text('12345 23456 34567 45678 56789'), findsOneWidget);
+    await tester.tap(find.text('代码一致'));
+    await tester.pumpAndSettle();
+    expect(await decision.answer, isTrue);
+    expect(app.approvals, isEmpty);
+    await tester.runAsync(() => app.setRequestPopups(false));
+    late PairApproval second;
+    final nextDecision = UserDecision(
+      dismiss: () {
+        app.approvals.remove(second);
+        app.notifyListeners();
+      },
+    );
+    second = PairApproval(
+      nextDecision,
+      PeerIdentity('另一台手机', 'b' * 64),
+      '11111 22222 33333 44444 55555',
+    );
+    app.approvals.add(second);
+    app.notifyListeners();
+    await tester.pumpAndSettle();
+    expect(find.text('收到待确认请求'), findsNothing);
+    expect(find.text('处理 1 项'), findsOneWidget);
+    app.respond(second, false);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   test('设备别名可清除，备注在同一身份重新配对后仍保留', () async {
     final bridge = PlatformBridge();
     addTearDown(bridge.dispose);
@@ -361,6 +427,34 @@ void main() {
     expect(find.text('drop.txt'), findsOneWidget);
     expect(app.files, isEmpty);
     final field = find.byType(EditableText).last;
+    final copied = await tester.runAsync(
+      () => File('${root.path}/copy.txt').writeAsString('copied file'),
+    );
+    messenger.setMockMethodCallHandler(platform, (call) async {
+      if (call.method == 'clipboardFiles') {
+        return {
+          'paths': [copied!.path],
+          'unreadable': 0,
+          'limited': 0,
+        };
+      }
+      return null;
+    });
+    await tester.tap(field);
+    await tester.runAsync(() async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await waitFor(
+        () => tester
+            .widget<ConversationThread>(find.byType(ConversationThread))
+            .draft
+            .attachments
+            .any((item) => item.file.offer.name == 'copy.txt'),
+      );
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('copy.txt'), findsOneWidget);
     await tester.enterText(field, '快捷回复');
     await tester.runAsync(() async {
       await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
@@ -377,6 +471,7 @@ void main() {
     final message = find.byWidgetPredicate(
       (widget) => widget is SelectableText && widget.data == '快捷回复',
     );
+    expect(find.byTooltip('复制消息'), findsOneWidget);
     app.outgoing.add(
       OutgoingTransfer(
         endpoint: Endpoint(InternetAddress.loopbackIPv4, 47591),
@@ -528,6 +623,55 @@ void main() {
     } finally {
       await restored.close();
     }
+  }, skip: !Platform.isWindows);
+
+  test('整个配对列表不可读时说明损坏范围并保留身份和原文件', () async {
+    final bridge = PlatformBridge();
+    addTearDown(bridge.dispose);
+    final profile = await Profile.load(bridge);
+    final id = profile.identity.key.fingerprint;
+    await profile.close();
+    await FlutterSecureStorageWindows().write(
+      key: 'paired-devices-v1',
+      value: '[]',
+      options: const {'useBackwardCompatibility': 'false'},
+    );
+    final file = File('${root.path}/flutter_secure_storage.dat');
+    final before = await file.readAsBytes();
+    final restored = await Profile.load(bridge);
+    addTearDown(restored.close);
+    expect(restored.recoveryNotice, contains('整个配对列表'));
+    expect(restored.identity.key.fingerprint, id);
+    expect(restored.paired, isEmpty);
+    expect(await file.readAsBytes(), before);
+  }, skip: !Platform.isWindows);
+
+  test('销毁模型可立即取消历史任务的回执查询', () async {
+    final active = model = await TransferModel.initialize();
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(server.close);
+    final endpoint = Endpoint(InternetAddress.loopbackIPv4, server.port);
+    final peer = server.first;
+    final queried =
+        OutgoingTransfer(endpoint: endpoint, items: [SendItem.text('待确认')])
+          ..ended = true
+          ..needsReceipt = true
+          ..peer = PeerIdentity('接收设备', 'b' * 64);
+    final latest = OutgoingTransfer(
+      endpoint: endpoint,
+      items: [SendItem.text('另一项')],
+    );
+    active.outgoing.addAll([latest, queried]);
+    final completed = expectLater(
+      active.query(queried, endpoint),
+      throwsA(isA<Exception>()),
+    );
+    final socket = await peer.timeout(const Duration(seconds: 3));
+    addTearDown(socket.destroy);
+    active.dispose();
+    await completed.timeout(const Duration(seconds: 2));
+    expect(queried.needsReceipt, isTrue);
+    expect(latest.cancellation.cancelled, isFalse);
   }, skip: !Platform.isWindows);
 
   test('启动 TCP 后发现服务初始化失败，重试沿用原监听端口', () async {

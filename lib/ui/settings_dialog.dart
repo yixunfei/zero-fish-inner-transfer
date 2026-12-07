@@ -74,6 +74,14 @@ class _SettingsDialog extends StatelessWidget {
               onChanged: (value) =>
                   runAction(model, () => model.setReceive(value)),
             ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('收到请求时弹窗提醒'),
+              subtitle: const Text('配对和接收申请仍可从会话或传输中心处理'),
+              value: model.profile.requestPopups,
+              onChanged: (value) =>
+                  runAction(model, () => model.setRequestPopups(value)),
+            ),
             ListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('接收位置'),

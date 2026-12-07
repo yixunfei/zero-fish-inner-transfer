@@ -75,19 +75,20 @@ class ChatHistory {
     try {
       final json = await readJournalFile(file, maxBytes: 2 * 1024 * 1024);
       final Object? entries;
+      DateTime? clearedAt;
+      var byPeer = <String, DateTime>{};
       if (json is Map<String, Object?>) {
         entries = json['entries'];
         final cleared = json['clearedAt'];
-        if (cleared is String) _clearedAt = DateTime.parse(cleared);
-        _clearedByPeer = jsonObject(json['clearedByPeer']).map((
-          fingerprint,
-          at,
-        ) {
-          if (!fingerprintPattern.hasMatch(fingerprint) || at is! String) {
-            throw const FormatException('无效的清理记录');
-          }
-          return MapEntry(fingerprint, DateTime.parse(at));
-        });
+        if (cleared is String) clearedAt = DateTime.parse(cleared);
+        if (json.containsKey('clearedByPeer')) {
+          byPeer = jsonObject(json['clearedByPeer']).map((fingerprint, at) {
+            if (!fingerprintPattern.hasMatch(fingerprint) || at is! String) {
+              throw const FormatException('无效的清理记录');
+            }
+            return MapEntry(fingerprint, DateTime.parse(at));
+          });
+        }
       } else {
         entries = json;
       }
@@ -95,8 +96,14 @@ class ChatHistory {
         throw const FormatException('无效的聊天记录');
       }
       _entries = entries.map(ChatEntry.fromJson).toList();
+      _clearedAt = clearedAt;
+      _clearedByPeer = byPeer;
+      _available = true;
     } on PathNotFoundException {
-      // There is no conversation yet.
+      _entries = [];
+      _clearedAt = null;
+      _clearedByPeer = {};
+      _available = true;
     } on Object {
       _available = false;
       rethrow;

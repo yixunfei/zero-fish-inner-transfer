@@ -151,6 +151,9 @@ class PairingProtocol {
     });
     final challenge = await link.receive({'challenge'});
     link.fileResume = challenge['fileResume'] == true;
+    if (link.fileResume && challenge['maxBlockSize'] == fastBlockSize) {
+      link.maxBlockSize = fastBlockSize;
+    }
     if (expectedDiscoveryId != null &&
         challenge['discoveryId'] != expectedDiscoveryId) {
       throw const NearbySelectionChanged();
@@ -218,10 +221,15 @@ class PairingProtocol {
     }
     final nonce = base64Url.encode(randomBytes(32));
     final localName = name();
+    if (intent == SessionIntent.offer && fileResume) {
+      link.maxBlockSize = fastBlockSize;
+    }
     await link.send('challenge', {
       'name': localName,
       'nonce': nonce,
       if (intent == SessionIntent.offer && fileResume) 'fileResume': true,
+      if (intent == SessionIntent.offer && fileResume)
+        'maxBlockSize': fastBlockSize,
       if (intent.allowsConfirmation) 'discoveryId': discoveryId,
     });
     final proof = await link.receive({'proof'});

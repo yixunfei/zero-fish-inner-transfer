@@ -15,7 +15,8 @@ class AndroidDocumentMetadataTest {
         val started = CountDownLatch(1)
         val release = CountDownLatch(1)
         try {
-            val found = metadata.collect(listOf("first", "slow", "broken", "last")) { key ->
+            var unavailable = 0
+            val found = metadata.collect(listOf("first", "slow", "broken", "last"), onUnavailable = { unavailable++ }) { key ->
                 when (key) {
                     "slow" -> {
                         started.countDown()
@@ -29,6 +30,7 @@ class AndroidDocumentMetadataTest {
             assertEquals(0L, started.count)
             assertEquals(1L, release.count)
             assertEquals(listOf("first" to 5, "last" to 4), found)
+            assertEquals(1, unavailable)
             assertEquals(listOf("later" to 7), metadata.collect(listOf("later")) { 7 })
         } finally {
             release.countDown()

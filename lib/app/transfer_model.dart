@@ -96,6 +96,7 @@ class TransferModel extends ChangeNotifier with WidgetsBindingObserver {
   Future<void>? _lastDesktopImport;
   int _draftGeneration = 0;
   bool querying = false;
+  TransferCancellation? _queryCancellation;
   Completer<void>? _outgoingOperation;
   bool _foreground = !Platform.isAndroid;
   bool _closed = false;
@@ -584,7 +585,7 @@ class TransferModel extends ChangeNotifier with WidgetsBindingObserver {
     } else {
       final approval = create(decision);
       approvals.add(approval);
-      if (approval is PairApproval) unawaited(platform.showPairingRequest());
+      if (profile.requestPopups) unawaited(platform.showIncomingRequest());
       _notify();
     }
     return decision;
@@ -946,21 +947,7 @@ class TransferModel extends ChangeNotifier with WidgetsBindingObserver {
         job.ended = true;
         _notify();
       } else {
-        await _transfer.send(
-          job,
-          update: _notify,
-          availableAlternates: availableAlternates,
-          beforePayload: () => _saveSendRecord(job, payloadStarted: true),
-          afterReceipt: () async {
-            try {
-              await _saveSendRecord(job, payloadStarted: true);
-            } on TransferException {
-              // An older checkpoint can account for at most one unconfirmed item.
-              // Do not send another item until the receipt is recorded locally.
-              if (job.results.length < job.offers.length) rethrow;
-            }
-          },
-        );
+        await _transmit(job, availableAlternates);
         if (networkGeneration == _networkGeneration) {
           _updateEndpointFingerprint(job);
         }
@@ -970,10 +957,85 @@ class TransferModel extends ChangeNotifier with WidgetsBindingObserver {
       } on TransferException {
         showNotice('发送结果无法更新到本机历史');
       }
+      await _autoRecover(job, networkGeneration);
     } finally {
       _outgoingOperation = null;
       operation.complete();
       _notify();
+    }
+  }
+
+  Future<void> _transmit(
+    OutgoingTransfer job,
+    Iterable<Endpoint> Function()? availableAlternates,
+  ) => _transfer.send(
+    job,
+    update: _notify,
+    availableAlternates: availableAlternates,
+    beforePayload: () => _saveSendRecord(job, payloadStarted: true),
+    afterReceipt: () async {
+      try {
+        await _saveSendRecord(job, payloadStarted: true);
+      } on TransferException {
+        // Do not send another item until its receipt is recorded locally.
+        if (job.results.length < job.offers.length) rethrow;
+      }
+    },
+  );
+
+  Future<void> _autoRecover(OutgoingTransfer first, int generation) async {
+    var current = first;
+    for (var attempt = 1; attempt <= 3; attempt++) {
+      if (_closed ||
+          !current.networkInterrupted ||
+          current.cancellation.cancelled ||
+          !current.resumeNegotiated ||
+          (!current.needsReceipt && current.results.isEmpty) ||
+          !current.offers.any((item) => item.kind == ItemKind.file)) {
+        return;
+      }
+      current.phase = current.needsReceipt ? '等待自动核对接收结果' : '等待自动续传';
+      _notify();
+      await Future<void>.delayed(Duration(seconds: attempt * 2));
+      if (_closed || generation != _networkGeneration) return;
+      final fingerprint =
+          current.peer?.fingerprint ?? current.expectedFingerprint;
+      if (fingerprint == null || !profile.paired.containsKey(fingerprint)) {
+        return;
+      }
+      final endpoint = _sendEndpoint(fingerprint) ?? current.endpoint;
+      if (current.needsReceipt) {
+        current.phase = '正在核对接收结果';
+        _notify();
+        try {
+          await _queryReceipt(current, endpoint);
+          if (_closed || generation != _networkGeneration) return;
+          _notify();
+        } on Exception {
+          continue;
+        }
+        if (current.needsReceipt) return;
+      }
+      final retry = current.prepareRetry(endpoint);
+      if (retry == null) return;
+      retry.phase = '正在自动续传';
+      outgoing.insert(0, retry);
+      _notify();
+      try {
+        await _saveSendRecord(retry);
+      } on TransferException {
+        outgoing.remove(retry);
+        showNotice(_sendHistoryUnavailable);
+        return;
+      }
+      current.registerRetry(retry);
+      await _transmit(retry, null);
+      try {
+        await _saveSendRecord(retry);
+      } on TransferException {
+        showNotice('自动续传结果无法更新到本机历史');
+      }
+      current = retry;
     }
   }
 
@@ -1006,7 +1068,7 @@ class TransferModel extends ChangeNotifier with WidgetsBindingObserver {
     querying = true;
     _notify();
     try {
-      await _transfer.query(job, endpoint, record: _saveSendRecord);
+      await _queryReceipt(job, endpoint);
       if (networkGeneration == _networkGeneration &&
           profile.paired.containsKey(job.peer?.fingerprint)) {
         _updateEndpointFingerprint(job);
@@ -1016,6 +1078,21 @@ class TransferModel extends ChangeNotifier with WidgetsBindingObserver {
       _outgoingOperation = null;
       operation.complete();
       _notify();
+    }
+  }
+
+  Future<void> _queryReceipt(OutgoingTransfer job, Endpoint endpoint) async {
+    if (_closed) throw const TransferException('查询已取消');
+    final cancellation = _queryCancellation = TransferCancellation();
+    try {
+      await _transfer.query(
+        job,
+        endpoint,
+        cancellation: cancellation,
+        record: _saveSendRecord,
+      );
+    } finally {
+      _queryCancellation = null;
     }
   }
 
@@ -1049,6 +1126,11 @@ class TransferModel extends ChangeNotifier with WidgetsBindingObserver {
     await profile.setReceiveEnabled(value);
     if (!value) _pauseIncoming();
     unawaited(discovery.refresh());
+    _notify();
+  }
+
+  Future<void> setRequestPopups(bool value) async {
+    await profile.setRequestPopups(value);
     _notify();
   }
 
@@ -1250,6 +1332,7 @@ class TransferModel extends ChangeNotifier with WidgetsBindingObserver {
       approval.decision.resolve(false);
     }
     if (sending) outgoing.first.cancellation.cancel();
+    _queryCancellation?.cancel();
     _shutdown =
         Future.wait<void>([
               ?_service?.close(),

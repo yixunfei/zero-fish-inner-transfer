@@ -195,10 +195,10 @@ class PlatformBridge {
   Future<void> exitApplication() =>
       _channel.invokeMethod<void>('exitApplication');
 
-  Future<void> showPairingRequest() async {
+  Future<void> showIncomingRequest() async {
     if (!Platform.isWindows) return;
     try {
-      await _channel.invokeMethod<void>('showPairingRequest');
+      await _channel.invokeMethod<void>('showIncomingRequest');
     } on PlatformException {
       // The approval remains available inside the app.
     } on MissingPluginException {
@@ -330,6 +330,20 @@ class PlatformBridge {
       throw const TransferException('剪贴板中没有新的截图');
     }
     return bytes;
+  }
+
+  Future<ImportedContent> clipboardFiles() async {
+    if (!Platform.isWindows) return const ImportedContent([]);
+    final result = await _channel.invokeMapMethod<Object?, Object?>(
+      'clipboardFiles',
+    );
+    if (result == null) return const ImportedContent([]);
+    final selection = _desktopSelection(result);
+    return fromPaths(
+      selection.paths,
+      nativeUnreadable: selection.unreadable,
+      nativeLimited: selection.limited,
+    );
   }
 
   Future<ImportedContent?> takeShare() async {

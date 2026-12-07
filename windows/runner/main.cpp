@@ -1,6 +1,7 @@
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
 #include <windows.h>
+#include <algorithm>
 
 #include "flutter_window.h"
 #include "startup_handoff.h"
@@ -9,9 +10,11 @@
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
   auto args = GetCommandLineArguments();
-  const bool background = args.size() == 1 && args.front() == "--background";
+  const bool has_arguments = !args.empty();
+  args.erase(std::remove(args.begin(), args.end(), L"--background"), args.end());
+  const bool background = has_arguments && args.empty();
   StartupHandoff handoff;
-  const auto launch = handoff.StartOrForward(background);
+  const auto launch = handoff.StartOrForward(background, args);
   if (launch == StartupHandoff::Result::forwarded) return EXIT_SUCCESS;
   if (launch == StartupHandoff::Result::unavailable) {
     ::MessageBoxW(nullptr,
@@ -33,9 +36,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   flutter::DartProject project(L"data");
 
-  if (background) args.clear();
-
-  project.set_dart_entrypoint_arguments(std::move(args));
+  std::vector<std::string> paths;
+  for (const auto& path : args) paths.push_back(Utf8FromUtf16(path.c_str()));
+  project.set_dart_entrypoint_arguments(std::move(paths));
 
   FlutterWindow window(project, handoff, background);
   Win32Window::Point origin(10, 10);

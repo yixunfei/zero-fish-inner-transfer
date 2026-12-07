@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../app/transfer_model.dart';
@@ -32,8 +34,12 @@ enum _DirectoryView { chats, contacts }
 
 class _ChatWorkspaceState extends State<ChatWorkspace> {
   final _drafts = <String, ConversationDraft>{};
+  final _promptedApprovals = <Approval>{};
   final _searchController = TextEditingController();
   _DirectoryView _view = _DirectoryView.chats;
+  bool _approvalPromptOpen = false;
+  bool _directoryCollapsed = false;
+  double _directoryWidth = 318;
   String? _peer;
   String _search = '';
   TransferModel get _model => widget.model;
@@ -43,11 +49,14 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
     super.initState();
     _peer = widget.initialPeer;
     _model.chat.markOpen(_peer);
+    _model.addListener(_queueApprovalPrompt);
+    _queueApprovalPrompt();
   }
 
   @override
   void dispose() {
     _model.chat.markOpen(null);
+    _model.removeListener(_queueApprovalPrompt);
     _searchController.dispose();
     super.dispose();
   }
@@ -55,6 +64,83 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
   void _select(String? peer) {
     setState(() => _peer = peer);
     _model.chat.markOpen(peer);
+  }
+
+  void _queueApprovalPrompt() {
+    _promptedApprovals.removeWhere(
+      (approval) => !_model.approvals.contains(approval),
+    );
+    if (!mounted || !_model.profile.requestPopups || _approvalPromptOpen) {
+      return;
+    }
+    final approval = _model.approvals
+        .where((item) => !_promptedApprovals.contains(item))
+        .firstOrNull;
+    if (approval == null) return;
+    _promptedApprovals.add(approval);
+    _approvalPromptOpen = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !_model.profile.requestPopups ||
+          !_model.approvals.contains(approval)) {
+        _approvalPromptOpen = false;
+        _queueApprovalPrompt();
+        return;
+      }
+      unawaited(_openApprovalPrompt(approval));
+    });
+  }
+
+  Future<void> _openApprovalPrompt(Approval approval) async {
+    BuildContext? dialogContext;
+    var closed = false;
+    unawaited(
+      approval.decision.answer.then((_) {
+        if (!closed && dialogContext?.mounted == true) {
+          final route = ModalRoute.of(dialogContext!);
+          if (route != null) Navigator.of(dialogContext!).removeRoute(route);
+        }
+      }),
+    );
+    final accepted = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialog) {
+        dialogContext = dialog;
+        if (!_model.approvals.contains(approval)) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!closed && dialog.mounted) {
+              final route = ModalRoute.of(dialog);
+              if (route != null) Navigator.of(dialog).removeRoute(route);
+            }
+          });
+        }
+        return AlertDialog(
+          title: const Text('收到待确认请求'),
+          scrollable: true,
+          content: SizedBox(
+            width: (MediaQuery.sizeOf(dialog).width - 48).clamp(260.0, 520.0),
+            child: ApprovalCard(
+              model: _model,
+              approval: approval,
+              onRespond: (value) => Navigator.pop(dialog, value),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('稍后处理'),
+            ),
+          ],
+        );
+      },
+    );
+    closed = true;
+    if (accepted != null && _model.approvals.contains(approval)) {
+      _model.respond(approval, accepted);
+    }
+    _approvalPromptOpen = false;
+    _queueApprovalPrompt();
   }
 
   Future<void> _transferCenter() async {
@@ -132,7 +218,7 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
             if (!didPop && !showDirectory) _select(null);
           },
           child: Scaffold(
-            appBar: showDirectory ? _appBar() : null,
+            appBar: showDirectory ? _appBar(wide) : null,
             body: SafeArea(
               top: !showDirectory,
               child: Column(
@@ -143,8 +229,37 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
                     child: wide
                         ? Row(
                             children: [
-                              SizedBox(width: 318, child: _directory(context)),
-                              const VerticalDivider(width: 1),
+                              if (!_directoryCollapsed) ...[
+                                SizedBox(
+                                  width: _directoryWidth.clamp(
+                                    240.0,
+                                    constraints.maxWidth - 360,
+                                  ),
+                                  child: _directory(context),
+                                ),
+                                MouseRegion(
+                                  cursor: SystemMouseCursors.resizeLeftRight,
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onHorizontalDragUpdate: (details) =>
+                                        setState(
+                                          () => _directoryWidth =
+                                              (_directoryWidth +
+                                                      details.delta.dx)
+                                                  .clamp(
+                                                    240.0,
+                                                    constraints.maxWidth - 360,
+                                                  ),
+                                        ),
+                                    onDoubleTap: () =>
+                                        setState(() => _directoryWidth = 318),
+                                    child: const SizedBox(
+                                      width: 8,
+                                      child: VerticalDivider(width: 1),
+                                    ),
+                                  ),
+                                ),
+                              ],
                               Expanded(child: thread),
                             ],
                           )
@@ -161,7 +276,7 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
     ),
   );
 
-  PreferredSizeWidget _appBar() => AppBar(
+  PreferredSizeWidget _appBar(bool wide) => AppBar(
     titleSpacing: 14,
     title: const Row(
       spacing: 9,
@@ -177,6 +292,15 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
       ],
     ),
     actions: [
+      if (wide)
+        IconButton(
+          onPressed: () =>
+              setState(() => _directoryCollapsed = !_directoryCollapsed),
+          tooltip: _directoryCollapsed ? '展开会话侧栏' : '折叠会话侧栏',
+          icon: Icon(
+            _directoryCollapsed ? Icons.menu_rounded : Icons.menu_open_rounded,
+          ),
+        ),
       IconButton(
         onPressed: () => addContact(context, _model, onConnected: _select),
         tooltip: '添加联系人',

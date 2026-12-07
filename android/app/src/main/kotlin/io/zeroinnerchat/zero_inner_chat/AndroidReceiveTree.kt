@@ -392,6 +392,7 @@ internal class AndroidReceiveTree(private val activity: Activity) {
     }
 
     fun dispose() {
+        if (worker.isShutdown) return
         picker?.success(null)
         picker = null
         listings.shutdown()

@@ -29,6 +29,7 @@ Var DesktopCheck
 Var MenuCheck
 Var StartupCheck
 
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE CheckInstallDir
 !insertmacro MUI_PAGE_DIRECTORY
 !define MUI_DIRECTORYPAGE_VARIABLE $DataDir
 !define MUI_DIRECTORYPAGE_TEXT_TOP "默认位置沿用已有身份、配对、设置和接收位置。选择新的数据根目录后，配置和历史存入 profile，收到的文件默认存入 received。选择空目录会创建新身份；原数据保留在原处。"
@@ -71,7 +72,7 @@ Function SaveOptions
   ${NSD_GetState} $StartupCheck $StartupOption
 FunctionEnd
 
-Function CheckPaths
+Function CheckInstallDir
   System::Call 'kernel32::GetFullPathNameW(w "$INSTDIR", i ${NSIS_MAX_STRLEN}, w .r0, p 0) i.r1'
   ${If} $1 == 0
   ${OrIf} $1 >= ${NSIS_MAX_STRLEN}
@@ -79,13 +80,6 @@ Function CheckPaths
     Abort
   ${EndIf}
   StrCpy $INSTDIR $0
-  System::Call 'kernel32::GetFullPathNameW(w "$DataDir", i ${NSIS_MAX_STRLEN}, w .r0, p 0) i.r1'
-  ${If} $1 == 0
-  ${OrIf} $1 >= ${NSIS_MAX_STRLEN}
-    MessageBox MB_OK|MB_ICONSTOP "数据路径无效或太长。" /SD IDOK
-    Abort
-  ${EndIf}
-  StrCpy $DataDir $0
   ${GetRoot} "$INSTDIR" $0
   ${If} $INSTDIR == "$0\"
   ${OrIf} $INSTDIR == "$0"
@@ -97,6 +91,17 @@ Function CheckPaths
     MessageBox MB_OK|MB_ICONSTOP "要移动已安装的程序，请先卸载旧版本。卸载会保留数据。" /SD IDOK
     Abort
   ${EndIf}
+FunctionEnd
+
+Function CheckPaths
+  Call CheckInstallDir
+  System::Call 'kernel32::GetFullPathNameW(w "$DataDir", i ${NSIS_MAX_STRLEN}, w .r0, p 0) i.r1'
+  ${If} $1 == 0
+  ${OrIf} $1 >= ${NSIS_MAX_STRLEN}
+    MessageBox MB_OK|MB_ICONSTOP "数据路径无效或太长。" /SD IDOK
+    Abort
+  ${EndIf}
+  StrCpy $DataDir $0
   System::Call 'shlwapi::PathIsPrefixW(w "$INSTDIR", w "$DataDir") i.r0'
   System::Call 'shlwapi::PathIsPrefixW(w "$DataDir", w "$INSTDIR") i.r1'
   ${If} $0 != 0

@@ -43,7 +43,7 @@ internal class AndroidSourceReaders {
         }
         worker.run(result) {
             val stream = worker.stream ?: throw IOException()
-            val bytes = ByteArray(64 * 1024)
+            val bytes = ByteArray(256 * 1024)
             val count = stream.read(bytes)
             if (count < 0) {
                 worker.verify?.invoke()

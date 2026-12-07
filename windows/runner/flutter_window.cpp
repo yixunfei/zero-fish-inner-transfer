@@ -115,7 +115,7 @@ std::optional<PathSelection> PickPaths(HWND owner, bool directory, bool media) {
   return selection;
 }
 
-PathSelection DroppedPaths(HDROP drop) {
+PathSelection DroppedPaths(HDROP drop, bool release = true) {
   const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
   PathSelection selection;
   selection.count = count;
@@ -127,7 +127,15 @@ PathSelection DroppedPaths(HDROP drop) {
       if (!text.empty()) selection.paths.emplace_back(std::move(text));
     }
   }
-  DragFinish(drop);
+  if (release) DragFinish(drop);
+  return selection;
+}
+
+std::optional<PathSelection> ClipboardPaths(HWND owner) {
+  if (!OpenClipboard(owner)) return std::nullopt;
+  const auto drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
+  auto selection = drop ? DroppedPaths(drop, false) : PathSelection{};
+  CloseClipboard();
   return selection;
 }
 
@@ -192,7 +200,7 @@ bool FlutterWindow::OnCreate() {
           PostMessageW(GetHandle(), kExitApplication, 0, 0);
           return;
         }
-        if (name == "showPairingRequest") {
+        if (name == "showIncomingRequest") {
           const HWND window = GetHandle();
           if (!IsWindowVisible(window)) {
             ShowWindow(window, SW_SHOWNOACTIVATE);
@@ -242,6 +250,15 @@ bool FlutterWindow::OnCreate() {
             result->Success(EncodableValue(std::move(*bytes)));
           } else {
             result->Success();
+          }
+          return;
+        }
+        if (name == "clipboardFiles") {
+          auto selection = ClipboardPaths(GetHandle());
+          if (selection) {
+            result->Success(EncodeFiles(std::move(*selection)));
+          } else {
+            result->Error("clipboard_unavailable");
           }
           return;
         }

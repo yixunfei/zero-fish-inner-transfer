@@ -65,6 +65,7 @@ class Profile {
     required this.themeMode,
     required this.appearance,
     required this.receiveEnabled,
+    required this.requestPopups,
     required this.destination,
     required this.paired,
     required this.recoveryNotice,
@@ -88,6 +89,7 @@ class Profile {
     _ => null,
   };
   bool receiveEnabled;
+  bool requestPopups;
   Directory destination;
   Map<String, PairedDevice> paired;
   final String? recoveryNotice;
@@ -125,7 +127,7 @@ class Profile {
         support,
         recoverIdentity: recoverIdentity,
       );
-      final (paired, skipped) = _readPaired(storedPaired);
+      final (paired, pairingNotice) = _readPaired(storedPaired);
       final storedName = await prefs.getString('deviceName');
       return Profile._(
         lock,
@@ -142,13 +144,10 @@ class Profile {
         },
         appearance: Appearance.parse(await prefs.getString('appearance')),
         receiveEnabled: await prefs.getBool('receiveEnabled') ?? true,
+        requestPopups: await prefs.getBool('requestPopups') ?? true,
         destination: await _destination(support, prefs, customRoot),
         paired: paired,
-        recoveryNotice: reset
-            ? '已重建本机身份并保留原安全存储，需要重新配对'
-            : skipped > 0
-            ? '已跳过 $skipped 条损坏的配对记录'
-            : null,
+        recoveryNotice: reset ? '已重建本机身份并保留原安全存储，需要重新配对' : pairingNotice,
       );
     } on Object {
       await lock.close();
@@ -194,7 +193,7 @@ class Profile {
     return Directory(p.join(base.path, 'Zero 接收'));
   }
 
-  static Future<(DeviceIdentity, String?, bool)> _loadIdentity(
+  static Future<(DeviceIdentity, Object?, bool)> _loadIdentity(
     ProfileSecrets secrets,
     Directory support, {
     required bool recoverIdentity,
@@ -250,13 +249,14 @@ class Profile {
     }
   }
 
-  static (Map<String, PairedDevice>, int) _readPaired(String? stored) {
-    if (stored == null) return ({}, 0);
+  static (Map<String, PairedDevice>, String?) _readPaired(Object? stored) {
+    if (stored == null) return ({}, null);
     final Map<String, Object?> fields;
     try {
+      if (stored is! String) throw const FormatException();
       fields = jsonObject(jsonDecode(stored));
     } on FormatException {
-      return ({}, 1);
+      return ({}, '无法读取整个配对列表，请恢复配对数据或重新配对设备');
     }
     final paired = <String, PairedDevice>{};
     var skipped = 0;
@@ -267,7 +267,7 @@ class Profile {
         skipped++;
       }
     }
-    return (paired, skipped);
+    return (paired, skipped == 0 ? null : '已跳过 $skipped 条损坏的配对记录');
   }
 
   static PairedDevice _pairedDevice(String id, Object? value) {
@@ -329,6 +329,11 @@ class Profile {
   Future<void> setReceiveEnabled(bool value) async {
     await _prefs.setBool('receiveEnabled', value);
     receiveEnabled = value;
+  }
+
+  Future<void> setRequestPopups(bool value) async {
+    await _prefs.setBool('requestPopups', value);
+    requestPopups = value;
   }
 
   Future<void> setDestination(Directory directory) async {

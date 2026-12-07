@@ -23,7 +23,7 @@ class StartupHandoff {
   ~StartupHandoff();
   StartupHandoff(const StartupHandoff&) = delete;
   StartupHandoff& operator=(const StartupHandoff&) = delete;
-  Result StartOrForward(bool background);
+  Result StartOrForward(bool background, const std::vector<std::wstring>& paths);
   bool MarkReady(HWND window) const;
   void ClearReady(HWND window) const;
   std::optional<Files> Read(const COPYDATASTRUCT* message) const;

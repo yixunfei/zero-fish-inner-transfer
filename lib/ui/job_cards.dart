@@ -12,10 +12,16 @@ import 'common.dart';
 import 'received_files_dialog.dart';
 
 class ApprovalCard extends StatelessWidget {
-  const ApprovalCard({super.key, required this.model, required this.approval});
+  const ApprovalCard({
+    super.key,
+    required this.model,
+    required this.approval,
+    this.onRespond,
+  });
 
   final TransferModel model;
   final Approval approval;
+  final ValueChanged<bool>? onRespond;
 
   @override
   Widget build(BuildContext context) => Panel(
@@ -93,11 +99,15 @@ class ApprovalCard extends StatelessWidget {
     runSpacing: 8,
     children: [
       FilledButton(
-        onPressed: () => model.respond(approval, true),
+        onPressed: () => onRespond == null
+            ? model.respond(approval, true)
+            : onRespond!(true),
         child: Text(accept),
       ),
       OutlinedButton(
-        onPressed: () => model.respond(approval, false),
+        onPressed: () => onRespond == null
+            ? model.respond(approval, false)
+            : onRespond!(false),
         child: Text(deny),
       ),
     ],

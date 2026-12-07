@@ -50,7 +50,7 @@ class ChatController {
     }
   }
 
-  Future<List<ChatEntry>> send(Set<String> recipients, String text) {
+  Future<List<ChatEntry>> send(Set<String> recipients, String text) async {
     if (recipients.isEmpty || recipients.length > maxChatRecipients) {
       throw TransferException('请选择 1 到 $maxChatRecipients 台设备');
     }
@@ -93,8 +93,15 @@ class ChatController {
     TransferCancellation cancellation,
   ) async {
     final results = <ChatEntry>[];
+    var recordedAny = false;
     for (final entry in entries) {
-      await history.save(entry);
+      try {
+        await history.save(entry);
+        recordedAny = true;
+      } on Exception {
+        results.add(entry.withResult('未发送，无法写入本机聊天记录'));
+        continue;
+      }
       update();
       String? failure;
       try {
@@ -112,11 +119,23 @@ class ChatController {
       } on Exception catch (error) {
         failure = cancellation.reason ?? transferError(error);
       }
-      final result = entry.withResult(failure);
-      await history.save(result);
+      var result = entry.withResult(failure);
+      try {
+        await history.save(result);
+      } on Exception {
+        result = ChatEntry(
+          peer: result.peer,
+          message: result.message,
+          sent: result.sent,
+          at: result.at,
+          delivered: result.delivered,
+          failure: '${failure ?? '已送达'}，但无法更新本机聊天记录',
+        );
+      }
       results.add(result);
       update();
     }
+    if (!recordedAny) throw const TransferException('未发送，无法写入本机聊天记录');
     return results;
   }
 }

@@ -102,9 +102,9 @@ Future<String?> sendItem(
       for (
         var offset = availableFrom;
         offset < bytes.length;
-        offset += blockSize
+        offset += link.maxBlockSize
       ) {
-        final end = math.min(offset + blockSize, bytes.length);
+        final end = math.min(offset + link.maxBlockSize, bytes.length);
         final chunk = bytes is Uint8List
             ? Uint8List.sublistView(bytes, offset, end)
             : bytes.sublist(offset, end);

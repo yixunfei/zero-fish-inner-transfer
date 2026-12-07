@@ -22,6 +22,7 @@ internal class AndroidDocumentMetadata(
     fun <Key, Info : Any> collect(
         keys: List<Key>,
         cancellation: Cancellation? = null,
+        onUnavailable: (() -> Unit)? = null,
         lookup: (Key) -> Info?,
     ): List<Pair<Key, Info>> {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(batchTimeoutMillis)
@@ -29,14 +30,20 @@ internal class AndroidDocumentMetadata(
         val found = mutableListOf<Pair<Key, Info>>()
         for (key in keys) {
             val remaining = deadline - System.nanoTime()
-            if (remaining <= 0 || Thread.currentThread().isInterrupted || cancellation?.cancelled == true) break
-            val info = query(minOf(remaining, fileLimit), cancellation) { lookup(key) }
+            if (Thread.currentThread().isInterrupted || cancellation?.cancelled == true) break
+            if (remaining <= 0) {
+                onUnavailable?.invoke()
+                break
+            }
+            val info = query(minOf(remaining, fileLimit), cancellation, onUnavailable) { lookup(key) }
             if (info != null) found += key to info
         }
         return found
     }
 
-    private fun <Info> query(waitNanos: Long, cancellation: Cancellation?, lookup: () -> Info?): Info? {
+    private fun <Info> query(
+        waitNanos: Long, cancellation: Cancellation?, onUnavailable: (() -> Unit)?, lookup: () -> Info?,
+    ): Info? {
         val pending = FutureTask<Info?> {
             if (cancellation?.cancelled == true) null else lookup()
         }
@@ -45,10 +52,12 @@ internal class AndroidDocumentMetadata(
             pool.execute(pending)
             pending.get(waitNanos, TimeUnit.NANOSECONDS)
         } catch (_: RejectedExecutionException) {
+            onUnavailable?.invoke()
             null
         } catch (_: CancellationException) {
             null
         } catch (_: TimeoutException) {
+            onUnavailable?.invoke()
             null
         } catch (_: ExecutionException) {
             null

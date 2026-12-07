@@ -223,12 +223,16 @@ internal class AndroidDocuments(
         val operation = ReceivedLookup(lookupId, result)
         receivedLookup = operation
         exports.execute {
-            val file = metadata.collect(listOf(path), operation.cancellation, ::receivedFile).firstOrNull()?.second
+            var timedOutOrBusy = false
+            val file = metadata.collect(listOf(path), operation.cancellation,
+                onUnavailable = { timedOutOrBusy = true }, lookup = ::receivedFile).firstOrNull()?.second
             activity.runOnUiThread {
                 if (receivedLookup !== operation) return@runOnUiThread
                 receivedLookup = null
                 if (!activity.hasWindowFocus()) {
-                    result.success(null)
+                    result.error("received_file_unfocused", "操作已中断，请回到应用后重试", null)
+                } else if (timedOutOrBusy) {
+                    result.error("received_file_timeout", "系统文件查询未能及时完成，请稍后重试", null)
                 } else if (file == null) {
                     result.error("received_file_unavailable", "无法读取此接收文件，请检查文件和接收目录", null)
                 } else {
@@ -350,7 +354,7 @@ internal class AndroidDocuments(
     ): Map<String, Any?> {
         val distinct = uris.distinct()
         val selected = distinct.take(MAX_FILES)
-        val files = metadata.collect(selected, cancellation, ::describeFile)
+        val files = metadata.collect(selected, cancellation, lookup = ::describeFile)
             .map { (uri, info) ->
                 mapOf("source" to uri.toString(), "name" to info.name, "size" to info.size, "lastModified" to info.lastModified)
             }

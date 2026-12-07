@@ -16,9 +16,22 @@ import 'resume_store.dart';
 const _itemReceiptTimeout = Duration(seconds: 60);
 const _destinationCheckTimeout = Duration(seconds: 15);
 const _maxInitialReceiptWrites = 4;
+const _maxPendingInbound = 4;
+const _inboundLimits = {
+  'identify': 4,
+  'probe': 4,
+  'query': 2,
+  'chat': 2,
+  'pair': 1,
+  'offer': 1,
+};
 
 class _TcpConnectTimeout extends TransferException {
   const _TcpConnectTimeout() : super('连接超时，请核对设备地址、网络和防火墙');
+}
+
+class _ItemReceiptTimeout extends TimeoutException {
+  _ItemReceiptTimeout() : super('等待接收回执超时，保存结果待核对', _itemReceiptTimeout);
 }
 
 typedef _ReceiptKey = (String fingerprint, String id);
@@ -106,6 +119,7 @@ class OutgoingTransfer {
   bool peerIdentityChanged = false;
   bool nearbySelectionChanged = false;
   bool resumeNegotiated = false;
+  bool networkInterrupted = false;
   int resumedBytes = 0;
   bool get canContinue =>
       ended &&
@@ -253,6 +267,7 @@ class TransferService {
   final ResumeStore? resumeStore;
   final discoveryId = newJobId();
   final _inbound = <TransferCancellation, Future<void>>{};
+  final _admitted = <TransferCancellation, String>{};
   final _readingReceipts = <_ReceiptKey>{};
   final _receiptAccess = <_ReceiptKey, Future<void>>{};
   final _initialReceiptWrites = <_ReceiptKey, Future<void>>{};
@@ -263,7 +278,6 @@ class TransferService {
   SecureLink? _authenticatingOffer;
   SecureLink? _authenticatingPair;
   TransferCancellation? _preflightingOffer;
-  bool _receiving = false;
   IncomingTransfer? _latestIncoming;
 
   int? get port => _listener?.port;
@@ -292,7 +306,7 @@ class TransferService {
     );
     _listener = listener;
     listener.listen((raw) {
-      if (_inbound.length >= 4) {
+      if (_inbound.length - _admitted.length >= _maxPendingInbound) {
         raw.destroy();
         return;
       }
@@ -358,6 +372,13 @@ class TransferService {
     } on Exception catch (error) {
       job.peerIdentityChanged = error is PeerIdentityChanged;
       job.nearbySelectionChanged = error is NearbySelectionChanged;
+      job.networkInterrupted =
+          !job.cancellation.cancelled &&
+          (error is SocketException ||
+              error is TimeoutException ||
+              error is _TcpConnectTimeout ||
+              error is TransferException &&
+                  (error.message == '连接中断' || error.message == '连接或等待响应超时'));
       job.failure = job.cancellation.reason ?? transferError(error);
     } finally {
       await link?.finish();
@@ -467,7 +488,12 @@ class TransferService {
     }
     job.phase = '等待接收回执';
     meter.publish(paused: true);
-    final reply = await link.awaitResponse(pending, _itemReceiptTimeout);
+    final Map<String, Object?> reply;
+    try {
+      reply = await link.awaitResponse(pending, _itemReceiptTimeout);
+    } on TimeoutException {
+      throw _ItemReceiptTimeout();
+    }
     final receipt = ItemReceipt.fromJson(reply['receipt']);
     if (receipt.index != index || (receipt.saved && receipt.digest != digest)) {
       throw const FormatException('接收回执与发送条目不一致');
@@ -499,16 +525,17 @@ class TransferService {
     OutgoingTransfer job,
     Endpoint endpoint, {
     Future<void> Function(OutgoingTransfer)? record,
+    TransferCancellation? cancellation,
   }) async {
     final fingerprint = job.peer?.fingerprint;
     if (fingerprint == null) {
       throw const TransferException('缺少经验证的接收设备身份');
     }
-    final cancellation = TransferCancellation();
+    final operation = cancellation ?? TransferCancellation();
     SecureLink? link;
     late final BatchReceipt receipt;
     try {
-      link = await _open(endpoint, cancellation);
+      link = await _open(endpoint, operation);
       await pairing.connect(
         link,
         SessionIntent.query,
@@ -522,6 +549,7 @@ class TransferService {
       receipt = BatchReceipt.fromJson(response['receipt']);
     } finally {
       await link?.finish();
+      operation.clear();
     }
     await _applyReceipt(job, endpoint, receipt, record: record);
   }
@@ -742,6 +770,7 @@ class TransferService {
     );
     cancellation.watch(raw.destroy);
     cancellation.check();
+    raw.setOption(SocketOption.tcpNoDelay, true);
     return raw;
   }
 
@@ -750,7 +779,21 @@ class TransferService {
     TransferCancellation cancellation,
   ) async {
     cancellation.check();
-    final link = await connectLink(raw);
+    // TLS takes ownership of the socket during the handshake. Stop waiting on
+    // cancellation and discard the secure link if it becomes available later.
+    final cancelled = Completer<SecureLink>();
+    final handshake = connectLink(raw).then((link) {
+      if (cancellation.cancelled) link.abort();
+      return link;
+    });
+    final opening = Future.any([handshake, cancelled.future]);
+    cancellation.watch(() {
+      raw.destroy();
+      if (!cancelled.isCompleted) {
+        cancelled.completeError(TransferException(cancellation.reason!));
+      }
+    });
+    final link = await opening;
     cancellation.watch(link.abort);
     cancellation.check();
     return link;
@@ -765,29 +808,33 @@ class TransferService {
     var reserved = false;
     try {
       final localAddress = raw.address;
+      raw.setOption(SocketOption.tcpNoDelay, true);
       final captureRoute = receiver.incomingRoute;
       final route = captureRoute == null ? null : await captureRoute(raw);
       cancellation.check();
       link = await acceptLink(raw, context);
       cancellation.watch(link.abort);
-      final hello = await link.receive({'hello'});
-      if (hello['intent'] == 'identify') {
+      final hello = await link.awaitResponse(
+        link.receive({'hello'}),
+        connectTimeout,
+      );
+      final purpose = jsonString(hello, 'intent');
+      final limit = _inboundLimits[purpose];
+      if (limit == null) throw const FormatException('无效的连接用途');
+      if (_admitted.values.where((value) => value == purpose).length >= limit) {
+        await link.send('error', {'code': 'busy'});
+        return;
+      }
+      _admitted[cancellation] = purpose;
+      if (purpose == 'identify') {
         await _describe(link, hello);
         return;
       }
-      if (hello['intent'] == SessionIntent.pair.name) {
-        if (_authenticatingPair != null) {
-          await link.send('error', {'code': 'busy'});
-          return;
-        }
+      if (purpose == SessionIntent.pair.name) {
         _authenticatingPair = link;
       }
-      if (hello['intent'] == SessionIntent.offer.name) {
-        if (_receiving) {
-          await link.send('error', {'code': 'busy'});
-          return;
-        }
-        _receiving = reserved = true;
+      if (purpose == SessionIntent.offer.name) {
+        reserved = true;
         _authenticatingOffer = link;
       }
       final (peer, intent) = await pairing
@@ -866,7 +913,7 @@ class TransferService {
           await link.finish();
         }
       } finally {
-        if (reserved) _receiving = false;
+        _admitted.remove(cancellation);
         cancellation.clear();
       }
     }
@@ -1260,6 +1307,7 @@ String transferError(Exception error) => switch (error) {
   TransferException() => error.message,
   HandshakeException() => '无法建立 TLS 1.3 加密连接',
   SocketException() => '无法连接或连接中断，请检查设备地址、网络和防火墙',
+  _ItemReceiptTimeout() => error.message!,
   TimeoutException() => '连接或等待响应超时',
   FileSystemException() => '无法读取或写入本机文件，请检查空间和访问权限',
   FormatException() => '设备验证或传输协议校验失败',

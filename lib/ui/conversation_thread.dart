@@ -116,7 +116,7 @@ class _ConversationThreadState extends State<ConversationThread> {
         _text.clear();
         widget.draft.text = '';
       }
-      setState(() => _feedback = null);
+      setState(() => _feedback = results.singleOrNull?.failure);
       if (results.length > 1) await _showBroadcastResult(results);
     } on Exception catch (error) {
       _showError(error);
@@ -150,7 +150,8 @@ class _ConversationThreadState extends State<ConversationThread> {
 
   Future<void> _retry(ChatEntry message) async {
     try {
-      await _model.chat.retry(message);
+      final results = await _model.chat.retry(message);
+      if (mounted) setState(() => _feedback = results.singleOrNull?.failure);
     } on Exception catch (error) {
       _showError(error);
     }
@@ -241,32 +242,100 @@ class _ConversationThreadState extends State<ConversationThread> {
     }
   }
 
-  Future<void> _screenshot({bool fromClipboard = false}) async {
+  Future<void> _screenshot() async {
     if (_importing || _sendingAttachments) return;
     setState(() => _importing = true);
     try {
-      final png = fromClipboard
-          ? await _model.platform.clipboardImage()
-          : await showDialog<Uint8List>(
-              context: context,
-              builder: (_) => _ScreenshotDialog(_model),
-            );
+      final png = await showDialog<Uint8List>(
+        context: context,
+        builder: (_) => _ScreenshotDialog(_model),
+      );
       if (!mounted || png == null) return;
-      final name = 'Screenshot-${DateTime.now().millisecondsSinceEpoch}.png';
-      final item = SendItem(
-        ItemOffer(ItemKind.file, name, png.length),
-        () => Stream.value(png),
-      );
-      setState(
-        () => _feedback = _appendAttachments(widget.draft, [
-          (file: item, preview: png),
-        ]),
-      );
+      _addClipboardImage(png);
     } on Exception catch (error) {
       _showError(error);
     } finally {
       if (mounted) setState(() => _importing = false);
     }
+  }
+
+  void _addClipboardImage(Uint8List png) {
+    final name = 'Screenshot-${DateTime.now().millisecondsSinceEpoch}.png';
+    final item = SendItem(
+      ItemOffer(ItemKind.file, name, png.length),
+      () => Stream.value(png),
+    );
+    setState(
+      () => _feedback = _appendAttachments(widget.draft, [
+        (file: item, preview: png),
+      ]),
+    );
+  }
+
+  Future<void> _pasteClipboard() async {
+    if (_importing || _sendingAttachments) return;
+    setState(() => _importing = true);
+    try {
+      final files = await _model.platform.clipboardFiles();
+      if (!mounted) return;
+      if (files.files.isNotEmpty || files.issues.isNotEmpty) {
+        setState(() {
+          _feedback = _appendAttachments(widget.draft, [
+            for (final file in files.files) (file: file, preview: null),
+          ], issues: files.issues);
+        });
+        return;
+      }
+      try {
+        final image = await _model.platform.clipboardImage();
+        if (mounted) _addClipboardImage(image);
+        return;
+      } on TransferException {
+        // The clipboard may contain plain text instead of an image.
+      }
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      if (!mounted) return;
+      if (data?.text case final text? when text.isNotEmpty) {
+        _insertPastedText(text);
+      } else {
+        setState(() => _feedback = '剪贴板中没有可发送的文件、图片或文字');
+      }
+    } on Exception catch (error) {
+      _showError(error);
+    } finally {
+      if (mounted) setState(() => _importing = false);
+    }
+  }
+
+  void _insertPastedText(String text) {
+    final current = _text.value;
+    final selection = current.selection.isValid
+        ? current.selection
+        : TextSelection.collapsed(offset: current.text.length);
+    final room =
+        maxChatCharacters -
+        current.text.length +
+        selection.end -
+        selection.start;
+    if (room <= 0) return;
+    var pasted = text.length > room ? text.substring(0, room) : text;
+    if (pasted.isNotEmpty &&
+        pasted.codeUnitAt(pasted.length - 1) >= 0xd800 &&
+        pasted.codeUnitAt(pasted.length - 1) <= 0xdbff) {
+      pasted = pasted.substring(0, pasted.length - 1);
+    }
+    final next = current.text.replaceRange(
+      selection.start,
+      selection.end,
+      pasted,
+    );
+    _text.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(
+        offset: selection.start + pasted.length,
+      ),
+    );
+    widget.draft.text = next;
   }
 
   @override
@@ -399,6 +468,11 @@ class _ConversationThreadState extends State<ConversationThread> {
                         control: true,
                       ): () =>
                           _send({_peer}),
+                      if (Platform.isWindows)
+                        const SingleActivator(
+                          LogicalKeyboardKey.keyV,
+                          control: true,
+                        ): _pasteClipboard,
                     },
                     child: TextField(
                       controller: _text,
@@ -466,8 +540,8 @@ class _ConversationThreadState extends State<ConversationThread> {
             icon: const Icon(Icons.screenshot_monitor_outlined),
           ),
           IconButton(
-            onPressed: enabled ? () => _screenshot(fromClipboard: true) : null,
-            tooltip: '粘贴剪贴板图片',
+            onPressed: enabled ? _pasteClipboard : null,
+            tooltip: '粘贴文件、图片或文字',
             icon: const Icon(Icons.content_paste_rounded),
           ),
         ],

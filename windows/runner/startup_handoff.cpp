@@ -78,20 +78,17 @@ std::wstring AbsolutePath(const wchar_t* value) {
   return path;
 }
 
-bool ForwardFiles(HWND window, const SharedSession& session) {
-  int argc = 0;
-  wchar_t** argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
-  if (!argv || argc == 0) return false;
-  const auto count = static_cast<unsigned>(argc - 1);
+bool ForwardFiles(HWND window, const SharedSession& session,
+                  const std::vector<std::wstring>& paths) {
+  const auto count = static_cast<unsigned>(paths.size());
   const auto inspected = std::min(count, kMaxInspectedPaths);
   std::wstring payload(kHeaderWords, L'\0');
   std::memcpy(payload.data(), session.token.data(), session.token.size());
   payload[kHeaderWords - 1] = static_cast<wchar_t>(count - inspected);
   for (unsigned index = 0; index < inspected; ++index) {
-    payload += AbsolutePath(argv[index + 1]);
+    payload += AbsolutePath(paths[index].c_str());
     payload.push_back(L'\0');
   }
-  ::LocalFree(argv);
   COPYDATASTRUCT message{kLaunchMessage,
                          static_cast<DWORD>(payload.size() * sizeof(wchar_t)),
                          payload.data()};
@@ -108,7 +105,8 @@ StartupHandoff::~StartupHandoff() {
   if (mapping_) ::CloseHandle(mapping_);
 }
 
-StartupHandoff::Result StartupHandoff::StartOrForward(bool background) {
+StartupHandoff::Result StartupHandoff::StartOrForward(
+    bool background, const std::vector<std::wstring>& paths) {
   const auto sid = UserSid(::GetCurrentProcess());
   if (sid.empty()) return Result::unavailable;
   const auto name = L"Local\\ZeroInnerChat.Launch.v1." + sid;
@@ -160,7 +158,7 @@ StartupHandoff::Result StartupHandoff::StartOrForward(bool background) {
       ::GetWindowThreadProcessId(window, &pid);
       if (pid == session.process_id && IsSameApplication(pid, sid)) {
         if (background) return Result::forwarded;
-        return ForwardFiles(window, session)
+        return ForwardFiles(window, session, paths)
             ? Result::forwarded : Result::unavailable;
       }
     }

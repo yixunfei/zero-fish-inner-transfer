@@ -148,7 +148,7 @@ void main() {
     );
     expect(verification.peer(old), isNull);
     expect(verification.peer(restarted), isNull);
-    replies.last.complete(null);
+    replies.last.completeError(const SocketException('探测失败'));
     await Future<void>.delayed(Duration.zero);
 
     elapsed = const Duration(seconds: 4);
@@ -707,6 +707,14 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(verification.peer(returned), isNull);
     expect(updates, 2);
+    elapsed = const Duration(seconds: 16);
+    refresh([returned]);
+    expect(replies, hasLength(3));
+    elapsed = const Duration(seconds: 26);
+    refresh([returned]);
+    replies.last.complete(identity);
+    await Future<void>.delayed(Duration.zero);
+    expect(verification.peer(returned), identity);
   });
 
   test('大量新端点出现时，已核验设备在到期前得到复核', () async {

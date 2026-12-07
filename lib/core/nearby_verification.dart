@@ -117,7 +117,12 @@ class NearbyVerification {
     try {
       final (id, endpoint) = candidate;
       final check = device.supportsIdentity ? identify ?? probe : probe;
-      final identity = await check(endpoint, id, pending.cancellation);
+      PeerIdentity? identity;
+      try {
+        identity = await check(endpoint, id, pending.cancellation);
+      } on Exception {
+        // A failed probe expires the old identity and uses the normal retry interval.
+      }
       if (pending.invalidated) return;
       final previous = _checks[candidate]?.peer;
       _checks[candidate] = (at: _now, peer: identity);

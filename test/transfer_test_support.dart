@@ -1,5 +1,16 @@
 part of 'transfer_test.dart';
 
+class _SelectiveChatHistory extends ChatHistory {
+  _SelectiveChatHistory(super.file, this.beforeSave);
+  final void Function(ChatEntry) beforeSave;
+
+  @override
+  Future<bool> save(ChatEntry entry) async {
+    beforeSave(entry);
+    return super.save(entry);
+  }
+}
+
 class _ObservedPairingLink extends SecureLink {
   _ObservedPairingLink(super.socket);
 

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' as developer;
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -13,10 +14,13 @@ const idleTimeout = Duration(seconds: 25);
 const decisionTimeout = Duration(seconds: 75);
 const decisionReadTimeout = Duration(seconds: 82);
 const blockSize = 64 * 1024;
+const fastBlockSize = 256 * 1024;
+const _flushThreshold = 1024 * 1024;
 const _maxControlSize = 128 * 1024;
 
 class SecureLink {
   bool fileResume = false;
+  int maxBlockSize = blockSize;
   SecureLink(this.socket) : _iterator = StreamIterator(socket) {
     // The sink can fail while waiting for a read or for a user's decision.
     unawaited(socket.done.then<void>((_) {}, onError: (_, _) {}));
@@ -118,7 +122,7 @@ class SecureLink {
     FutureOr<void> Function(Uint8List) consume,
   ) async {
     final length = await _readLength(idleTimeout);
-    if (length > blockSize || length > remaining) {
+    if (length > maxBlockSize || length > remaining) {
       throw const FormatException('条目内容超过申请大小');
     }
     if (length != 0) await _read(length, consume, idleTimeout);
@@ -128,7 +132,7 @@ class SecureLink {
   Future<void> writeBlock(List<int> bytes) async {
     checkOpen();
     _write(bytes);
-    if (_queued >= 512 * 1024) await flush();
+    if (_queued >= _flushThreshold) await flush();
   }
 
   Future<void> flush() async {
@@ -220,7 +224,6 @@ class SecureLink {
     if (reason != null) _closeReason = reason;
     _closingSignal.complete();
     _closing = _destroy();
-    _closing!.ignore(); // finish() still observes any shutdown failure.
   }
 
   Future<void> finish() {
@@ -239,20 +242,40 @@ class SecureLink {
   }
 
   Future<void> _destroy() async {
-    socket.destroy();
-    await _iterator.cancel();
+    try {
+      try {
+        socket.destroy();
+      } finally {
+        await _iterator.cancel();
+      }
+    } catch (error, stack) {
+      // All protocol results have already been decided when the link closes.
+      developer.log(
+        '关闭传输连接失败',
+        name: 'zero_inner_chat.transfer',
+        error: error,
+        stackTrace: stack,
+      );
+    }
   }
 }
 
 Future<SecureLink> openLink(Socket raw, Future<SecureSocket> handshake) async {
+  var expired = false;
   try {
-    final socket = await handshake.timeout(
-      connectTimeout,
-      onTimeout: () {
-        raw.destroy();
-        throw const TransferException('加密连接超时');
-      },
-    );
+    final socket = await handshake
+        .then((socket) {
+          if (expired) socket.destroy();
+          return socket;
+        })
+        .timeout(
+          connectTimeout,
+          onTimeout: () {
+            expired = true;
+            raw.destroy();
+            throw const TransferException('加密连接超时');
+          },
+        );
     if (socket.selectedProtocol != transferAlpn) {
       socket.destroy();
       throw const TransferException('对方未启用兼容的加密传输协议');

@@ -76,6 +76,11 @@ void main() {
     expect(find.text('已另存文件'), findsOneWidget);
     await save(null);
     expect(find.textContaining('已另存'), findsNothing);
+    const unfocused = '操作已中断，请回到应用后重试';
+    await save(
+      PlatformException(code: 'received_file_unfocused', message: unfocused),
+    );
+    expect(find.text(unfocused), findsOneWidget);
     const remaining = '另存失败，目标目录可能留有未写完的文件，请检查';
     await save(PlatformException(code: 'export_cleanup', message: remaining));
     expect(find.text(remaining), findsOneWidget);
