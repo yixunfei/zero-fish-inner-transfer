@@ -1,7 +1,7 @@
 name: zero_fish_inner_transfer
 description: Windows 和 Android 的跨设备本地传输工具
 publish_to: none
-version: 0.1.6+7
+version: 0.1.7+8
 
 environment:
   sdk: ^3.12.1

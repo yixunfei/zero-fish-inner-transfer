@@ -10,12 +10,18 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_windows/shared_preferences_windows.dart';
 
 import '../core/identity.dart';
+import '../core/connection.dart' show transferAlpn;
 import '../core/journal_file.dart';
 import '../core/models.dart';
 import 'appearance.dart';
 import 'contact_email.dart';
 import 'platform_bridge.dart';
 import 'profile_secrets.dart';
+
+class ProfileRecoveryRequired extends TransferException {
+  ProfileRecoveryRequired(Directory support, String reason)
+    : super('$reason\n数据目录：${support.path}');
+}
 
 class PairedDevice {
   const PairedDevice(
@@ -61,6 +67,7 @@ class Profile {
     required this.receiveEnabled,
     required this.destination,
     required this.paired,
+    required this.recoveryNotice,
   });
 
   final Directory support;
@@ -83,9 +90,13 @@ class Profile {
   bool receiveEnabled;
   Directory destination;
   Map<String, PairedDevice> paired;
+  final String? recoveryNotice;
   Future<void> _trustUpdates = Future.value();
 
-  static Future<Profile> load(PlatformBridge platform) async {
+  static Future<Profile> load(
+    PlatformBridge platform, {
+    bool recoverIdentity = false,
+  }) async {
     final customRoot = Platform.isWindows ? await _installedDataRoot() : null;
     final support = customRoot == null
         ? await getApplicationSupportDirectory()
@@ -109,10 +120,12 @@ class Profile {
               ),
             );
       final secrets = ProfileSecrets(support);
-      final (storedIdentity, storedPaired) = await secrets.read();
-      final identity = storedIdentity == null
-          ? await _createIdentity(secrets)
-          : _readIdentity(storedIdentity);
+      final (identity, storedPaired, reset) = await _loadIdentity(
+        secrets,
+        support,
+        recoverIdentity: recoverIdentity,
+      );
+      final (paired, skipped) = _readPaired(storedPaired);
       final storedName = await prefs.getString('deviceName');
       return Profile._(
         lock,
@@ -130,7 +143,12 @@ class Profile {
         appearance: Appearance.parse(await prefs.getString('appearance')),
         receiveEnabled: await prefs.getBool('receiveEnabled') ?? true,
         destination: await _destination(support, prefs, customRoot),
-        paired: _readPaired(storedPaired),
+        paired: paired,
+        recoveryNotice: reset
+            ? '已重建本机身份并保留原安全存储，需要重新配对'
+            : skipped > 0
+            ? '已跳过 $skipped 条损坏的配对记录'
+            : null,
       );
     } on Object {
       await lock.close();
@@ -176,56 +194,104 @@ class Profile {
     return Directory(p.join(base.path, 'Zero 接收'));
   }
 
-  static Future<DeviceIdentity> _createIdentity(ProfileSecrets store) async {
+  static Future<(DeviceIdentity, String?, bool)> _loadIdentity(
+    ProfileSecrets secrets,
+    Directory support, {
+    required bool recoverIdentity,
+  }) async {
+    try {
+      final (storedIdentity, pairing) = await secrets.read();
+      if (storedIdentity != null) {
+        return (_readIdentity(storedIdentity), pairing, false);
+      }
+    } on FileSystemException {
+      throw TransferException('无法访问本机安全存储，请检查数据目录权限后重试\n${support.path}');
+    } on Exception catch (error) {
+      final reason = error is TransferException ? error.message : '无法读取本机安全存储';
+      if (!recoverIdentity) throw ProfileRecoveryRequired(support, reason);
+      try {
+        return (await _createIdentity(secrets, recover: true), null, true);
+      } on Exception {
+        throw ProfileRecoveryRequired(support, '无法重建设备身份，请检查可用空间和权限后重试');
+      }
+    }
+    return (await _createIdentity(secrets), null, false);
+  }
+
+  static Future<DeviceIdentity> _createIdentity(
+    ProfileSecrets store, {
+    bool recover = false,
+  }) async {
     // Only PEM strings cross the isolate boundary.
     final pem = await Isolate.run(() {
       final identity = DeviceIdentity.generate();
       return (identity.certificate, identity.privateKeyPem);
     });
-    await store.write(
-      identityRecord,
-      jsonEncode({'certificate': pem.$1, 'private': pem.$2}),
-    );
-    return DeviceIdentity.fromPem(pem.$1, pem.$2);
+    final identity = DeviceIdentity.fromPem(pem.$1, pem.$2);
+    final record = jsonEncode({'certificate': pem.$1, 'private': pem.$2});
+    if (recover) {
+      await store.recoverIdentity(record);
+    } else {
+      await store.write(identityRecord, record);
+    }
+    return identity;
   }
 
   static DeviceIdentity _readIdentity(String stored) {
     final fields = jsonObject(jsonDecode(stored));
-    return DeviceIdentity.fromPem(
-      jsonString(fields, 'certificate'),
-      jsonString(fields, 'private'),
-    );
+    final certificate = jsonString(fields, 'certificate');
+    final key = jsonString(fields, 'private');
+    try {
+      return DeviceIdentity.fromPem(certificate, key)
+        ..serverContext(transferAlpn);
+    } on Object {
+      // The PEM decoder can throw both exceptions and errors on corrupt input.
+      throw const FormatException('本机设备身份记录无法读取');
+    }
   }
 
-  static Map<String, PairedDevice> _readPaired(String? stored) {
-    if (stored == null) return {};
-    final fields = jsonObject(jsonDecode(stored));
-    return fields.map((id, value) {
-      final row = jsonObject(value);
-      final name = jsonString(row, 'name');
-      if (!fingerprintPattern.hasMatch(id) || !validAlias(name)) {
-        throw const FormatException('本机配对记录无法读取');
+  static (Map<String, PairedDevice>, int) _readPaired(String? stored) {
+    if (stored == null) return ({}, 0);
+    final Map<String, Object?> fields;
+    try {
+      fields = jsonObject(jsonDecode(stored));
+    } on FormatException {
+      return ({}, 1);
+    }
+    final paired = <String, PairedDevice>{};
+    var skipped = 0;
+    for (final MapEntry(key: id, :value) in fields.entries) {
+      try {
+        paired[id] = _pairedDevice(id, value);
+      } on FormatException {
+        skipped++;
       }
-      return MapEntry(
-        id,
-        PairedDevice(
-          PeerIdentity(name, id),
-          jsonBool(row, 'auto'),
-          note: switch (row['note']) {
-            final String note when validAlias(note) => note,
-            _ => '',
-          },
-          email: switch (row['email']) {
-            final String email when validContactEmail(email) => email,
-            _ => '',
-          },
-          lastEndpoint: switch (row['endpoint']) {
-            final String endpoint => Endpoint.parse(endpoint),
-            _ => null,
-          },
-        ),
-      );
-    });
+    }
+    return (paired, skipped);
+  }
+
+  static PairedDevice _pairedDevice(String id, Object? value) {
+    final row = jsonObject(value);
+    final name = jsonString(row, 'name');
+    if (!fingerprintPattern.hasMatch(id) || !validAlias(name)) {
+      throw const FormatException('本机配对记录无法读取');
+    }
+    return PairedDevice(
+      PeerIdentity(name, id),
+      jsonBool(row, 'auto'),
+      note: switch (row['note']) {
+        final String note when validAlias(note) => note,
+        _ => '',
+      },
+      email: switch (row['email']) {
+        final String email when validContactEmail(email) => email,
+        _ => '',
+      },
+      lastEndpoint: switch (row['endpoint']) {
+        final String endpoint => Endpoint.parse(endpoint),
+        _ => null,
+      },
+    );
   }
 
   Future<void> rename(String value) async {

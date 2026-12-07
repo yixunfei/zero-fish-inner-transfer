@@ -60,12 +60,17 @@ class TransferModel extends ChangeNotifier with WidgetsBindingObserver {
 
   final PlatformBridge platform;
   final Profile profile;
-  late final TransferService _transfer;
+  TransferService? _service;
+  TransferService get _transfer => _service!;
   late final SendHistory _history;
-  late final NearbyVerification _nearbyVerification;
+  NearbyVerification? _verification;
+  NearbyVerification get _nearbyVerification => _verification!;
   late final ReceivePartials _receivePartials;
-  late final Discovery discovery;
-  late final ChatController chat;
+  Discovery? _discovery;
+  Discovery get discovery => _discovery!;
+  ChatController? _chat;
+  ChatController get chat => _chat!;
+  Future<void>? _shutdown;
   final _contactEndpoints = <String, Endpoint>{};
   final conversationDropTargets = <ConversationDrop>{};
   TransferCancellation? _pairing;
@@ -199,18 +204,29 @@ class TransferModel extends ChangeNotifier with WidgetsBindingObserver {
   static Future<TransferModel> initialize({
     Future<List<NetworkInterface>> Function()? listInterfaces,
     List<String> launchPaths = const [],
+    bool recoverIdentity = false,
   }) async {
     final platform = PlatformBridge();
-    platform.bufferDesktopDrops(launchPaths);
-    Profile? profile;
+    TransferModel? model;
     try {
-      profile = await Profile.load(platform);
-      final model = TransferModel._(platform, profile);
+      platform.bufferDesktopDrops(launchPaths);
+      final profile = await Profile.load(
+        platform,
+        recoverIdentity: recoverIdentity,
+      );
+      model = TransferModel._(platform, profile);
       await model._start(listInterfaces);
+      if (profile.recoveryNotice case final warning?) {
+        model.notice = [warning, ?model.notice].join('\n');
+      }
       return model;
     } on Object {
-      platform.dispose();
-      await profile?.close();
+      if (model == null) {
+        platform.dispose();
+      } else {
+        model.dispose();
+        await model._shutdown;
+      }
       rethrow;
     }
   }
@@ -260,7 +276,7 @@ class TransferModel extends ChangeNotifier with WidgetsBindingObserver {
     } on Object {
       notice = '无法读取本机聊天记录，请检查数据目录';
     }
-    _transfer = TransferService(
+    _service = TransferService(
       PairingProtocol(
         identity: profile.identity,
         name: () => profile.name,
@@ -308,13 +324,13 @@ class TransferModel extends ChangeNotifier with WidgetsBindingObserver {
       journal,
       resumeStore: checkpoints,
     );
-    chat = ChatController(
+    _chat = ChatController(
       history: chatHistory,
       service: _transfer,
       endpointFor: _sendEndpoint,
       update: _notify,
     );
-    _nearbyVerification = NearbyVerification(
+    _verification = NearbyVerification(
       probe: _transfer.verifyNearby,
       identify: _transfer.identifyNearby,
       update: _notify,
@@ -324,7 +340,7 @@ class TransferModel extends ChangeNotifier with WidgetsBindingObserver {
     } on SocketException {
       await _transfer.start(port: 0);
     }
-    discovery = Discovery(
+    _discovery = Discovery(
       port: port,
       sessionId: _transfer.discoveryId,
       name: () => profile.name,
@@ -448,8 +464,8 @@ class TransferModel extends ChangeNotifier with WidgetsBindingObserver {
     _endpointFingerprints.clear();
     if (clearContacts) _contactEndpoints.clear();
     _pairing?.cancel(reason: _sendNetworkChanged);
-    chat.resetNetwork();
-    _nearbyVerification.reset();
+    _chat?.resetNetwork();
+    _verification?.reset();
   }
 
   void _recordContact(PeerIdentity peer, Endpoint endpoint) {
@@ -1224,24 +1240,37 @@ class TransferModel extends ChangeNotifier with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    if (_closed) return;
     _closed = true;
     WidgetsBinding.instance.removeObserver(this);
     platform.dispose();
-    discovery.stop();
+    _discovery?.stop();
     _resetNetworkVerification();
     for (final approval in approvals) {
       approval.decision.resolve(false);
     }
     if (sending) outgoing.first.cancellation.cancel();
-    unawaited(
-      Future.wait([
-        _transfer.close(),
-        ?_pairOperation,
-        ?chat.pending,
-        if (_outgoingOperation case final operation?) operation.future,
-      ]).whenComplete(profile.close),
-    );
-    unawaited(platform.multicast(false).catchError((Object _) {}));
+    _shutdown =
+        Future.wait<void>([
+              ?_service?.close(),
+              ?_pairOperation?.then<void>((_) {}),
+              ?_chat?.pending,
+              ?_outgoingOperation?.future,
+              if (Platform.isAndroid) platform.multicast(false),
+            ])
+            .whenComplete(profile.close)
+            .then<void>(
+              (_) {},
+              onError: (Object error, StackTrace stack) {
+                FlutterError.reportError(
+                  FlutterErrorDetails(
+                    exception: error,
+                    stack: stack,
+                    context: ErrorDescription('closing the transfer model'),
+                  ),
+                );
+              },
+            );
     super.dispose();
   }
 }

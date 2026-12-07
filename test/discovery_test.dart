@@ -302,6 +302,7 @@ void main() {
       interface.addresses.first,
     ]);
     final stalled = Completer<List<NetworkInterface>>();
+    final stalledRetry = Completer<List<NetworkInterface>>();
     final initial = Completer<void>();
     final recovered = Completer<void>();
     final reserved = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
@@ -325,6 +326,7 @@ void main() {
       listInterfaces: () => switch (++queries) {
         1 => Future.value([old]),
         2 => stalled.future,
+        3 => stalledRetry.future,
         _ => Future.value([next]),
       },
     );
@@ -334,8 +336,9 @@ void main() {
       final polling = discovery.refresh();
       expect(queries, 2);
       expect(discovery.addresses.single.interface, same(old));
-      await recovered.future.timeout(const Duration(seconds: 5));
+      await recovered.future.timeout(const Duration(seconds: 14));
       expect(stalled.isCompleted, isFalse);
+      expect(stalledRetry.isCompleted, isFalse);
       expect(changes, 1);
 
       stalled.complete([old]);
@@ -346,6 +349,7 @@ void main() {
     } finally {
       discovery.stop();
       if (!stalled.isCompleted) stalled.complete([old]);
+      stalledRetry.complete([old]);
     }
   });
 
@@ -611,10 +615,25 @@ void main() {
     Timer? keepAlive;
     try {
       discovery.start();
-      await listening.future.timeout(const Duration(seconds: 2));
-      announce(47591);
-      announce(47592);
-      await bothSeen.future.timeout(const Duration(seconds: 2));
+      await listening.future.timeout(
+        const Duration(seconds: 2),
+        onTimeout: () => throw StateError('未打开 UDP 发现套接字'),
+      );
+      // On Windows the first loopback packet can be lost during socket startup.
+      final advertiseBoth = Timer.periodic(const Duration(milliseconds: 50), (
+        _,
+      ) {
+        announce(47591);
+        announce(47592);
+      });
+      try {
+        await bothSeen.future.timeout(
+          const Duration(seconds: 2),
+          onTimeout: () => throw StateError('未收到两个回环公告'),
+        );
+      } finally {
+        advertiseBoth.cancel();
+      }
       keepAlive = Timer.periodic(
         const Duration(seconds: 1),
         (_) => announce(47592),

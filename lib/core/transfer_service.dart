@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:developer' as developer;
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -255,7 +256,8 @@ class TransferService {
   final _readingReceipts = <_ReceiptKey>{};
   final _receiptAccess = <_ReceiptKey, Future<void>>{};
   final _initialReceiptWrites = <_ReceiptKey, Future<void>>{};
-  final _busyStorage = <Object>{};
+  final _busyStorage = <Object, int>{};
+  final _pendingSpaceChecks = <Object, int>{};
   ServerSocket? _listener;
   _ReceiptKey? _receivingReceipt;
   SecureLink? _authenticatingOffer;
@@ -273,8 +275,11 @@ class TransferService {
     _preflightingOffer?.cancel();
   }
 
-  bool isStorageBusy(ReceiveDestination destination) =>
-      _busyStorage.contains(destination.storageKey);
+  bool isStorageBusy(ReceiveDestination destination) {
+    final key = destination.storageKey;
+    return _busyStorage.containsKey(key) ||
+        _pendingSpaceChecks.containsKey(key);
+  }
 
   Future<void> start({
     InternetAddress? address,
@@ -292,21 +297,27 @@ class TransferService {
         return;
       }
       final cancellation = TransferCancellation()..watch(raw.destroy);
-      final session = _serve(raw, context, cancellation);
-      _inbound[cancellation] = session;
-      unawaited(
-        session.whenComplete(() {
+      _inbound[cancellation] = _serve(raw, context, cancellation).then<void>(
+        (_) {
           _inbound.remove(cancellation);
-        }),
+        },
+        onError: (Object error, StackTrace stack) {
+          _inbound.remove(cancellation);
+          _reportIncomingError(error, stack);
+        },
       );
-    });
+    }, onError: _reportIncomingError);
   }
 
   Future<void> close() async {
     final listener = _listener;
     _listener = null;
     _latestIncoming = null;
-    await listener?.close();
+    try {
+      await listener?.close();
+    } catch (error, stack) {
+      _reportIncomingError(error, stack);
+    }
     final sessions = Map.of(_inbound);
     for (final cancellation in sessions.keys) {
       cancellation.cancel();
@@ -456,9 +467,7 @@ class TransferService {
     }
     job.phase = '等待接收回执';
     meter.publish(paused: true);
-    final reply = await pending.timeout(
-      checkpoint == null ? _itemReceiptTimeout : resumePreparationTimeout,
-    );
+    final reply = await link.awaitResponse(pending, _itemReceiptTimeout);
     final receipt = ItemReceipt.fromJson(reply['receipt']);
     if (receipt.index != index || (receipt.saved && receipt.digest != digest)) {
       throw const FormatException('接收回执与发送条目不一致');
@@ -850,9 +859,16 @@ class TransferService {
     } finally {
       if (identical(_authenticatingPair, link)) _authenticatingPair = null;
       if (reserved) _receivingReceipt = null;
-      await link?.finish();
-      if (reserved) _receiving = false;
-      cancellation.clear();
+      try {
+        if (link == null) {
+          raw.destroy();
+        } else {
+          await link.finish();
+        }
+      } finally {
+        if (reserved) _receiving = false;
+        cancellation.clear();
+      }
     }
   }
 
@@ -974,8 +990,8 @@ class TransferService {
     if (files.isNotEmpty) job.phase = '正在检查接收目录';
     job.cancellation.watch(link.cancelIncoming);
     _latestIncoming = job;
-    receiver.update(job);
     try {
+      receiver.update(job);
       job.cancellation.check();
       link.watchForPeerClose();
       if (files.isNotEmpty &&
@@ -1004,8 +1020,12 @@ class TransferService {
             await _record(job, publishingLocation: location);
             job.publishingLocation = location;
           },
-          holdFileCleanup: (completion) =>
-              unawaited(_trackStorage(job.destination, () => completion)),
+          holdFileCleanup: (completion) => unawaited(
+            _trackStorage(
+              job.destination,
+              () => completion,
+            ).then<void>((_) {}, onError: _reportIncomingError),
+          ),
           settlePublication: (item) => _settlePublication(job, item),
           resume: checkpoints != null && offer.resumeKey != null
               ? () => checkpoints.open(
@@ -1026,6 +1046,9 @@ class TransferService {
       job.failure = job.cancellation.cancelled
           ? '本机已取消传输'
           : transferError(error);
+    } catch (_) {
+      job.failure = '接收过程中发生异常，请重试';
+      rethrow;
     } finally {
       job.ended = true;
       receiver.update(job);
@@ -1045,8 +1068,9 @@ class TransferService {
           preserveHistoryOrder: true,
         ),
       );
-    } on Exception {
+    } on Exception catch (error, stack) {
       // The last durable receipt still marks this file as possibly published.
+      _reportIncomingError(error, stack);
       return;
     }
     job.received.add(item);
@@ -1059,11 +1083,30 @@ class TransferService {
     Future<T> Function() operation,
   ) async {
     final key = destination.storageKey;
-    _busyStorage.add(key);
+    _busyStorage.update(key, (count) => count + 1, ifAbsent: () => 1);
     try {
       return await operation();
     } finally {
-      _busyStorage.remove(key);
+      _releaseStorage(_busyStorage, key);
+    }
+  }
+
+  Future<bool> _checkSpace(ReceiveDestination destination, int bytes) async {
+    final key = destination.storageKey;
+    _pendingSpaceChecks.update(key, (count) => count + 1, ifAbsent: () => 1);
+    try {
+      return await destination.hasSpace(bytes);
+    } finally {
+      _releaseStorage(_pendingSpaceChecks, key);
+    }
+  }
+
+  void _releaseStorage(Map<Object, int> operations, Object key) {
+    final remaining = operations[key]! - 1;
+    if (remaining == 0) {
+      operations.remove(key);
+    } else {
+      operations[key] = remaining;
     }
   }
 
@@ -1073,13 +1116,21 @@ class TransferService {
     int bytes,
   ) async {
     var code = 'storage_busy';
-    if (!isStorageBusy(job.destination)) {
+    final key = job.destination.storageKey;
+    // Allow a retry after a timed-out probe while bounding outstanding I/O.
+    if (!_busyStorage.containsKey(key) && (_pendingSpaceChecks[key] ?? 0) < 2) {
       _preflightingOffer = job.cancellation;
       try {
         final ready = await Future.any<bool>([
-          _trackStorage(job.destination, () => job.destination.hasSpace(bytes)),
+          _trackStorage(
+            job.destination,
+            () => _checkSpace(
+              job.destination,
+              bytes,
+            ).timeout(_destinationCheckTimeout),
+          ),
           link.whenClosing.then((_) => throw const TransferException('连接中断')),
-        ]).timeout(_destinationCheckTimeout);
+        ]);
         if (ready) return true;
         code = 'space';
       } on FileSystemException catch (error) {
@@ -1163,7 +1214,9 @@ class TransferService {
     // receipt reserved until the write settles, including during shutdown.
     _initialReceiptWrites[key] = write
         .then<void>((_) {}, onError: (_, _) {})
-        .whenComplete(() => _initialReceiptWrites.remove(key));
+        .whenComplete(() {
+          _initialReceiptWrites.remove(key);
+        });
     return write;
   }
 
@@ -1192,6 +1245,15 @@ class TransferService {
       preserveHistoryOrder: preserveHistoryOrder,
     );
   }
+}
+
+void _reportIncomingError(Object error, StackTrace stack) {
+  developer.log(
+    '接收服务发生异常',
+    name: 'zero_inner_chat.transfer',
+    error: error,
+    stackTrace: stack,
+  );
 }
 
 String transferError(Exception error) => switch (error) {

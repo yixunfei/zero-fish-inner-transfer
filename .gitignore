@@ -47,5 +47,16 @@ app.*.map.json
 # Local project records and release credentials
 /docs/STATUS.md
 /docs/需求规划.md
+/docs/代码审查报告.md
+/.workbuddy/
 /logo2.webp
 /.release-signing/
+*.jks
+*.keystore
+*.p12
+*.dpapi
+
+# Local performance probes
+/tools/m0_android_baseline.c
+/tools/m0_link.dart
+/tools/m0_windows_disk.dart

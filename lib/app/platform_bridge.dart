@@ -95,19 +95,50 @@ class PlatformBridge {
   final _startupDesktopPaths = <String>[];
   int _startupDesktopUnreadable = 0;
   int _startupDesktopLimited = 0;
+  bool _handlingMethods = false;
+  void Function(HotspotStatus)? _onHotspot;
+  Future<void> Function()? _onShare;
+  Future<void> Function(List<String>, int, int, Offset?)? _onDesktopFiles;
 
   void bufferDesktopDrops(List<String> launchPaths) {
     if (!Platform.isWindows) return;
     _bufferDesktopFiles(launchPaths, 0, 0);
-    _channel.setMethodCallHandler((call) async {
-      if (call.method != 'desktopFiles') return;
-      final selection = _desktopSelection(call.arguments as Map);
-      _bufferDesktopFiles(
-        selection.paths,
-        selection.unreadable,
-        selection.limited,
-      );
-    });
+    _registerMethodHandler();
+  }
+
+  void _registerMethodHandler() {
+    if (_handlingMethods) return;
+    _channel.setMethodCallHandler(_handleMethodCall);
+    _handlingMethods = true;
+  }
+
+  Future<void> _handleMethodCall(MethodCall call) async {
+    switch (call.method) {
+      case 'hotspot':
+        _onHotspot?.call(HotspotStatus.fromMap(call.arguments as Map));
+      case 'shareReady':
+        await _onShare?.call();
+      case 'desktopFiles':
+        final fields = call.arguments as Map;
+        final selection = _desktopSelection(fields);
+        if (_onDesktopFiles case final deliver?) {
+          await deliver(
+            selection.paths,
+            selection.unreadable,
+            selection.limited,
+            switch ((fields['x'], fields['y'])) {
+              (final int x, final int y) => Offset(x.toDouble(), y.toDouble()),
+              _ => null,
+            },
+          );
+        } else {
+          _bufferDesktopFiles(
+            selection.paths,
+            selection.unreadable,
+            selection.limited,
+          );
+        }
+    }
   }
 
   void _bufferDesktopFiles(List<String> paths, int unreadable, int limited) {
@@ -124,26 +155,10 @@ class PlatformBridge {
     required Future<void> Function(List<String>, int, int, Offset?)
     onDesktopFiles,
   }) {
-    _channel.setMethodCallHandler((call) async {
-      switch (call.method) {
-        case 'hotspot':
-          onHotspot(HotspotStatus.fromMap(call.arguments as Map));
-        case 'shareReady':
-          await onShare();
-        case 'desktopFiles':
-          final fields = call.arguments as Map;
-          final selection = _desktopSelection(fields);
-          await onDesktopFiles(
-            selection.paths,
-            selection.unreadable,
-            selection.limited,
-            switch ((fields['x'], fields['y'])) {
-              (final int x, final int y) => Offset(x.toDouble(), y.toDouble()),
-              _ => null,
-            },
-          );
-      }
-    });
+    _onHotspot = onHotspot;
+    _onShare = onShare;
+    _onDesktopFiles = onDesktopFiles;
+    _registerMethodHandler();
     if (_startupDesktopPaths.isNotEmpty ||
         _startupDesktopUnreadable > 0 ||
         _startupDesktopLimited > 0) {
@@ -164,7 +179,13 @@ class PlatformBridge {
 
   void dispose() {
     discardDesktopImports();
-    _channel.setMethodCallHandler(null);
+    if (_handlingMethods) {
+      _channel.setMethodCallHandler(null);
+      _handlingMethods = false;
+    }
+    _onHotspot = null;
+    _onShare = null;
+    _onDesktopFiles = null;
   }
 
   void discardDesktopImports() {
@@ -232,7 +253,8 @@ class PlatformBridge {
   Future<int> availableBytes(String path) async {
     if (Platform.isWindows) return windowsAvailableBytes(path);
     try {
-      return (await _channel.invokeMethod<int>('availableBytes', path))!;
+      return await _channel.invokeMethod<int>('availableBytes', path) ??
+          (throw FileSystemException('无法读取磁盘可用空间', path));
     } on PlatformException {
       throw FileSystemException('无法读取磁盘可用空间', path);
     }
@@ -296,7 +318,8 @@ class PlatformBridge {
       _channel.invokeMethod<void>('composeEmail', mailto);
 
   Future<int> startScreenshot() async =>
-      (await _channel.invokeMethod<int>('startScreenshot'))!;
+      await _channel.invokeMethod<int>('startScreenshot') ??
+      (throw const TransferException('截图工具未返回状态，请重试'));
 
   Future<Uint8List> clipboardImage({int? after}) async {
     final bytes = await _channel.invokeMethod<Uint8List>(

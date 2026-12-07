@@ -28,11 +28,16 @@ class SecureLink {
   Uint8List _buffer = Uint8List(0);
   int _offset = 0;
   int _queued = 0;
-  bool _closed = false;
+  bool _reading = false;
+  TransferException _closeReason = const TransferException('连接中断');
   final _closingSignal = Completer<void>();
   Future<void>? _closing;
   bool get isClosed => _closingSignal.isCompleted;
   Future<void> get whenClosing => _closingSignal.future;
+
+  void checkOpen() {
+    if (isClosed) throw _closeReason;
+  }
 
   void watchForPeerClose() {
     if (isClosed || _offset < _buffer.length || _pendingRead != null) return;
@@ -40,8 +45,8 @@ class SecureLink {
     final next = _pendingRead = _iterator.moveNext();
     unawaited(
       next.then<void>((hasData) {
-        if (!hasData) abort();
-      }, onError: (Object _, StackTrace _) => abort()),
+        if (!hasData) _disconnect();
+      }, onError: (Object _, StackTrace _) => _disconnect()),
     );
   }
 
@@ -53,9 +58,8 @@ class SecureLink {
     if (size < 1 || size > _maxControlSize) {
       throw const FormatException('控制消息过大或为空');
     }
-    final content = BytesBuilder(copy: false);
-    await _read(size, content.add, idleTimeout).timeout(idleTimeout);
-    final message = jsonObject(jsonDecode(utf8.decode(content.takeBytes())));
+    final content = await _readBytes(size, idleTimeout);
+    final message = jsonObject(jsonDecode(utf8.decode(content)));
     if (message['type'] == 'error') {
       throw TransferException(switch (message['code']) {
         'disabled' => '对方当前关闭接收或不在前台',
@@ -77,15 +81,18 @@ class SecureLink {
   }
 
   Future<void> send(String type, [Map<String, Object?> fields = const {}]) {
-    if (isClosed) throw const TransferException('传输连接已关闭');
+    checkOpen();
     _writeControl(type, fields);
     return flush();
   }
 
   void cancelIncoming() {
     if (isClosed) return;
+    _closeReason = const TransferException('传输已取消');
+    final cancellation = _notifyCancellation();
+    _closing = cancellation;
+    cancellation.ignore();
     _closingSignal.complete();
-    _closing ??= _notifyCancellation();
   }
 
   Future<void> _notifyCancellation() async {
@@ -119,12 +126,13 @@ class SecureLink {
   }
 
   Future<void> writeBlock(List<int> bytes) async {
+    checkOpen();
     _write(bytes);
     if (_queued >= 512 * 1024) await flush();
   }
 
   Future<void> flush() async {
-    if (isClosed) throw const TransferException('传输连接已关闭');
+    checkOpen();
     try {
       await socket.flush().timeout(idleTimeout);
     } on StateError {
@@ -134,7 +142,6 @@ class SecureLink {
   }
 
   void _write(List<int> bytes) {
-    if (_closed) throw const TransferException('传输连接已关闭');
     try {
       socket.add(
         (ByteData(4)..setUint32(0, bytes.length)).buffer.asUint8List(),
@@ -146,52 +153,94 @@ class SecureLink {
     _queued += bytes.length + 4;
   }
 
-  Future<int> _readLength(Duration? timeout) async {
+  Future<int> _readLength(Duration? timeout) async =>
+      ByteData.sublistView(await _readBytes(4, timeout)).getUint32(0);
+
+  Future<Uint8List> _readBytes(int count, Duration? timeout) async {
     final bytes = BytesBuilder(copy: false);
-    final read = _read(4, bytes.add, timeout);
-    await (timeout == null ? read : read.timeout(timeout));
-    return ByteData.sublistView(bytes.takeBytes()).getUint32(0);
+    final read = _read(count, bytes.add, null);
+    await (timeout == null ? read : awaitResponse(read, timeout));
+    return bytes.takeBytes();
   }
+
+  Future<T> awaitResponse<T>(Future<T> response, Duration timeout) =>
+      response.timeout(
+        timeout,
+        onTimeout: () {
+          _disconnect(reason: const TransferException('连接或等待响应超时'));
+          throw TimeoutException('等待对方响应超时', timeout);
+        },
+      );
 
   Future<void> _read(
     int count,
     FutureOr<void> Function(Uint8List) consume,
     Duration? timeout,
   ) async {
-    while (count > 0) {
-      if (isClosed) throw const TransferException('传输已取消');
-      if (_offset == _buffer.length) {
-        final next = _pendingRead ?? _iterator.moveNext();
-        _pendingRead = null;
-        if (!await (timeout == null ? next : next.timeout(timeout))) {
-          throw const TransferException('连接中断');
+    checkOpen();
+    if (_reading) throw StateError('Only one protocol read may be active');
+    _reading = true;
+    try {
+      while (count > 0) {
+        checkOpen();
+        if (_offset == _buffer.length) {
+          final next = _pendingRead ??= _iterator.moveNext();
+          try {
+            if (!await (timeout == null
+                ? next
+                : awaitResponse(next, timeout))) {
+              _disconnect();
+              checkOpen();
+            }
+            checkOpen();
+            _buffer = _iterator.current;
+            _offset = 0;
+          } on SocketException {
+            _disconnect();
+            throw _closeReason;
+          } finally {
+            _pendingRead = null;
+          }
         }
-        _buffer = _iterator.current;
-        _offset = 0;
+        final take = math.min(count, _buffer.length - _offset);
+        final chunk = Uint8List.sublistView(_buffer, _offset, _offset + take);
+        _offset += take;
+        count -= take;
+        await consume(chunk);
       }
-      final take = math.min(count, _buffer.length - _offset);
-      final chunk = Uint8List.sublistView(_buffer, _offset, _offset + take);
-      _offset += take;
-      count -= take;
-      await consume(chunk);
+    } finally {
+      _reading = false;
     }
   }
 
-  void abort() => unawaited(finish());
+  void abort() => _disconnect(reason: const TransferException('传输已取消'));
 
-  Future<void> finish() => _closing ??= _shutdown();
+  void _disconnect({TransferException? reason}) {
+    if (isClosed) return;
+    if (reason != null) _closeReason = reason;
+    _closingSignal.complete();
+    _closing = _destroy();
+    _closing!.ignore(); // finish() still observes any shutdown failure.
+  }
+
+  Future<void> finish() {
+    if (!isClosed) _closingSignal.complete();
+    return _closing ??= _shutdown();
+  }
 
   Future<void> _shutdown() async {
-    _closed = true;
-    if (!isClosed) _closingSignal.complete();
     try {
       await socket.close().timeout(const Duration(seconds: 2));
     } on Object {
       // Receipt delivery is confirmed by the remote reader or a later query.
     } finally {
-      socket.destroy();
-      await _iterator.cancel();
+      await _destroy();
     }
+  }
+
+  Future<void> _destroy() async {
+    socket.destroy();
+    await _iterator.cancel();
   }
 }
 

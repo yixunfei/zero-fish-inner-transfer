@@ -31,7 +31,7 @@ Future<String?> sendItem(
   ResumeCheckpoint? checkpoint,
   void Function(int)? onResumed,
 }) async {
-  if (link.isClosed) throw const TransferException('传输已取消');
+  link.checkOpen();
   final digest = _DigestSink();
   final hash = sha256.startChunkedConversion(digest);
   final iterator = _source(item);
@@ -58,6 +58,7 @@ Future<String?> sendItem(
   }
 
   var readable = iterator != null;
+  var resumeMismatch = false;
   var readTimedOut = false;
   try {
     if (checked) await ready();
@@ -90,7 +91,7 @@ Future<String?> sendItem(
           prefixClosed = true;
           checked = true;
           if (prefixDigest.value != checkpoint!.digest) {
-            readable = false;
+            resumeMismatch = true;
             break;
           }
           onResumed?.call(resumeOffset);
@@ -126,13 +127,17 @@ Future<String?> sendItem(
       }
     }
   }
-  if (link.isClosed) throw const TransferException('传输已取消');
+  link.checkOpen();
   await ready();
-  final result = readable && checked && sent == item.offer.size
+  final result =
+      readable && checked && !resumeMismatch && sent == item.offer.size
       ? digest.value
       : null;
   await link.writeBlock(const []);
-  await link.send('itemEnd', {'digest': result});
+  await link.send('itemEnd', {
+    'digest': result,
+    if (resumeMismatch) 'resumeMismatch': true,
+  });
   return result;
 }
 
@@ -176,7 +181,11 @@ Future<ReceivedItem> receiveItem(
 
   void detachIfClosing() {
     if (closing && activity != _FileActivity.idle) {
-      detach(const TransferException('传输已取消'));
+      try {
+        link.checkOpen();
+      } on TransferException catch (error, stack) {
+        detach(error, stack);
+      }
     }
   }
 
@@ -232,13 +241,14 @@ Future<ReceivedItem> _receiveItem(
   ItemOutcome? storageError;
   (Object, StackTrace)? terminalError;
   var cleanupActivity = _FileActivity.cleaning;
+  var discardCheckpoint = false;
   var size = 0;
   ReceivedItem failed(ItemOutcome outcome) =>
       ReceivedItem(ItemReceipt(index: index, outcome: outcome));
 
   try {
     if (text == null) {
-      if (link.isClosed) throw const TransferException('传输已取消');
+      link.checkOpen();
       link.watchForPeerClose();
       try {
         onActivity(_FileActivity.staging);
@@ -249,7 +259,7 @@ Future<ReceivedItem> _receiveItem(
           final prefixHash = sha256.startChunkedConversion(prefixDigest);
           try {
             await for (final bytes in checkpoint.readPrefix()) {
-              if (link.isClosed) throw const TransferException('连接中断');
+              link.checkOpen();
               prefixHash.add(bytes);
               hash.add(bytes);
               size += bytes.length;
@@ -294,19 +304,27 @@ Future<ReceivedItem> _receiveItem(
               await target.write(chunk);
             } on FileSystemException catch (error) {
               storageError = _writeFailure(error);
-              staged = null;
               await target.discard();
+              staged = null;
             } finally {
               onActivity(_FileActivity.idle);
             }
           }
-          if (link.isClosed) throw const TransferException('传输已取消');
+          link.checkOpen();
           onBytes(chunk.length);
         }) !=
         0) {}
     hash.close();
     final trailer = await link.receive({'itemEnd'});
     final expected = trailer['digest'];
+    if (staged case final ResumeStagedFile checkpoint
+        when expected == null &&
+            trailer['resumeMismatch'] == true &&
+            checkpoint.offset > 0 &&
+            checkpoint.offset == size) {
+      discardCheckpoint = true;
+      return failed(ItemOutcome.resume);
+    }
     if (expected == null) return failed(ItemOutcome.source);
     if (expected != digest.value || size != item.size) {
       return failed(ItemOutcome.integrity);
@@ -328,7 +346,7 @@ Future<ReceivedItem> _receiveItem(
       }
     }
     final target = staged!;
-    if (link.isClosed) throw const TransferException('传输已取消');
+    link.checkOpen();
     link.watchForPeerClose();
     try {
       onActivity(_FileActivity.writing);
@@ -338,12 +356,12 @@ Future<ReceivedItem> _receiveItem(
     } finally {
       onActivity(_FileActivity.idle);
     }
-    if (link.isClosed) throw const TransferException('传输已取消');
+    link.checkOpen();
     // The journal must cover the interval when the filesystem may publish.
     await recordPublishing(target.location);
     if (link.isClosed) {
       await recordPublishing(null);
-      throw const TransferException('传输已取消');
+      link.checkOpen();
     }
     try {
       cleanupActivity = _FileActivity.publishing;
@@ -374,6 +392,7 @@ Future<ReceivedItem> _receiveItem(
         onActivity(cleanupActivity);
       }
       if (target is ResumeStagedFile &&
+          !discardCheckpoint &&
           (link.isClosed ||
               terminalError?.$1 is SocketException ||
               terminalError?.$1 is TimeoutException ||

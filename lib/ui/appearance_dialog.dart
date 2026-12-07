@@ -195,7 +195,7 @@ class _AppearanceDialogState extends State<_AppearanceDialog> {
           _style = BackdropStyle.photo;
         });
       }
-    } on Object catch (error) {
+    } on Exception catch (error) {
       if (mounted) {
         setState(
           () => _message = error is TransferException

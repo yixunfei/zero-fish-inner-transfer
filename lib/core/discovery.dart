@@ -12,6 +12,7 @@ const _interval = Duration(seconds: 2);
 const _expiry = Duration(seconds: 7);
 const _interfaceTimeout = Duration(seconds: 3);
 const _maxInterfaceQueries = 2;
+const _maxInterfaceRetryDelay = Duration(seconds: 60);
 const _discoveryTag = 'zero-inner-chat';
 
 class LocalAddress {
@@ -125,6 +126,8 @@ class Discovery {
   Timer? _timer;
   var _generation = 0;
   var _interfaceQueries = 0;
+  var _interfaceTimeouts = 0;
+  Duration _retryInterfacesAt = Duration.zero;
   int? _pollingGeneration;
   bool _refreshAgain = false;
   Set<(int, InternetAddress)>? _network;
@@ -161,6 +164,8 @@ class Discovery {
 
   void resetNetwork() {
     _invalidateNetwork();
+    _interfaceTimeouts = 0;
+    _retryInterfacesAt = Duration.zero;
     onNetworkChanged();
     update(true);
     unawaited(refresh());
@@ -198,7 +203,7 @@ class Discovery {
   }
 
   Future<void> _poll(int generation) async {
-    final interfaces = await _readInterfaces();
+    final interfaces = await _readInterfaces(generation);
     if (generation != _generation) return;
     if (interfaces == null) {
       _maintainDiscovery();
@@ -245,19 +250,37 @@ class Discovery {
     _maintainDiscovery(changed: changed);
   }
 
-  Future<List<NetworkInterface>?> _readInterfaces() async {
-    if (_interfaceQueries >= _maxInterfaceQueries) return null;
+  Future<List<NetworkInterface>?> _readInterfaces(int generation) async {
+    if (_interfaceQueries >= _maxInterfaceQueries ||
+        _clock.elapsed < _retryInterfacesAt) {
+      return null;
+    }
     _interfaceQueries++;
-    // A caller deadline does not end the underlying interface enumeration.
-    final query = Future.sync(_listInterfaces).whenComplete(() {
-      _interfaceQueries--;
-    });
     try {
-      return await query.timeout(_interfaceTimeout);
+      final result = await Future.sync(
+        _listInterfaces,
+      ).timeout(_interfaceTimeout);
+      if (generation == _generation) {
+        _interfaceTimeouts = 0;
+        _retryInterfacesAt = Duration.zero;
+      }
+      return result;
     } on TimeoutException {
+      if (generation != _generation) return null;
+      // An OS query may never return. Retry with backoff to bound the rate
+      // of new queries, and only use results received within their deadline.
+      if (_interfaceTimeouts < 6) _interfaceTimeouts++;
+      if (_interfaceTimeouts > 1) {
+        final delay = _interval * (1 << (_interfaceTimeouts - 1));
+        _retryInterfacesAt =
+            _clock.elapsed +
+            (delay > _maxInterfaceRetryDelay ? _maxInterfaceRetryDelay : delay);
+      }
       return null;
     } on SocketException {
       return null;
+    } finally {
+      _interfaceQueries--;
     }
   }
 

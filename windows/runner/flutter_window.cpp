@@ -339,7 +339,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       background_ = true;
       ShowWindow(hwnd, SW_HIDE);
     } else {
-      ShowWindow(hwnd, SW_MINIMIZE);
+      DestroyWindow(hwnd);
     }
     return 0;
   }
@@ -392,12 +392,19 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     const auto drop = reinterpret_cast<HDROP>(wparam);
     POINT position{};
     const bool inside = DragQueryPoint(drop, &position) != FALSE;
+    std::optional<POINT> view_position;
+    if (inside && flutter_controller_) {
+      // Flutter hit tests use physical pixels relative to its child view.
+      HWND view = flutter_controller_->view()->GetNativeWindow();
+      MapWindowPoints(hwnd, view, &position, 1);
+      view_position = position;
+    }
     auto selection = DroppedPaths(drop);
     if (platform_) {
       platform_->InvokeMethod(
           "desktopFiles",
-          std::make_unique<EncodableValue>(EncodeFiles(
-              std::move(selection), inside ? std::optional(position) : std::nullopt)));
+          std::make_unique<EncodableValue>(
+              EncodeFiles(std::move(selection), view_position)));
     }
     return 0;
   }
@@ -413,7 +420,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   switch (message) {
     case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+      if (flutter_controller_) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
       break;
   }
 

@@ -16,24 +16,49 @@ const _missingIdentity = TransferException('本机设备身份记录缺失，请
 
 class ProfileSecrets {
   ProfileSecrets(Directory support)
-    : _windowsFile = File(p.join(support.path, 'flutter_secure_storage.dat'));
+    : _windowsFile = File(p.join(support.path, 'flutter_secure_storage.dat')),
+      _androidPointer = File(p.join(support.path, 'secure-storage-profile'));
 
-  static const _portable = FlutterSecureStorage(
-    aOptions: AndroidOptions(resetOnError: false),
-  );
+  static FlutterSecureStorage _portable(String? namespace) =>
+      FlutterSecureStorage(
+        aOptions: AndroidOptions(
+          resetOnError: false,
+          storageNamespace: namespace,
+        ),
+      );
 
   final File _windowsFile;
+  final File _androidPointer;
+  String? _namespace;
 
   Future<(String?, String?)> read() async {
     final String? identity;
     final String? pairing;
     if (Platform.isWindows) {
       final saved = await _readWindows();
-      identity = saved[identityRecord];
-      pairing = saved[pairingRecord];
+      identity = switch (saved[identityRecord]) {
+        final String value => value,
+        null => null,
+        _ => throw const FormatException('本机设备身份记录无法读取'),
+      };
+      pairing = switch (saved[pairingRecord]) {
+        final String value => value,
+        null => null,
+        _ => '',
+      };
     } else {
-      identity = await _portable.read(key: identityRecord);
-      pairing = await _portable.read(key: pairingRecord);
+      try {
+        final namespace = await _androidPointer.readAsString();
+        if (!jobIdPattern.hasMatch(namespace)) {
+          throw const FormatException('本机安全存储配置无法读取');
+        }
+        _namespace = 'zero-recovery-$namespace';
+      } on PathNotFoundException {
+        _namespace = null;
+      }
+      final storage = _portable(_namespace);
+      identity = await storage.read(key: identityRecord);
+      pairing = await storage.read(key: pairingRecord);
     }
     if (identity == null && pairing != null) throw _missingIdentity;
     return (identity, pairing);
@@ -41,7 +66,7 @@ class ProfileSecrets {
 
   Future<void> write(String key, String value) async {
     if (!Platform.isWindows) {
-      await _portable.write(key: key, value: value);
+      await _portable(_namespace).write(key: key, value: value);
       return;
     }
     final saved = await _readWindows();
@@ -49,11 +74,34 @@ class ProfileSecrets {
       throw _missingIdentity;
     }
     saved[key] = value;
-    final encrypted = _crypt(utf8.encode(jsonEncode(saved)), protect: true);
-    await replaceJournalBytes(_windowsFile, encrypted);
+    await _writeWindows(saved);
   }
 
-  Future<Map<String, String>> _readWindows() async {
+  Future<void> recoverIdentity(String value) async {
+    final recovery = newJobId();
+    if (Platform.isWindows) {
+      final backup = '${_windowsFile.path}.$recovery.bak';
+      await _windowsFile.copy(backup);
+      await _writeWindows({identityRecord: value});
+    } else {
+      final namespace = 'zero-recovery-$recovery';
+      final storage = _portable(namespace);
+      await storage.write(key: identityRecord, value: value);
+      if (await storage.read(key: identityRecord) != value) {
+        throw const TransferException('无法验证新设备身份');
+      }
+      await replaceJournalBytes(_androidPointer, utf8.encode(recovery));
+      _namespace = namespace;
+    }
+  }
+
+  Future<void> _writeWindows(Map<String, Object?> records) =>
+      replaceJournalBytes(
+        _windowsFile,
+        _crypt(utf8.encode(jsonEncode(records)), protect: true),
+      );
+
+  Future<Map<String, Object?>> _readWindows() async {
     final List<int> encrypted;
     try {
       encrypted = await _windowsFile.readAsBytes();
@@ -61,11 +109,7 @@ class ProfileSecrets {
       return {};
     }
     final plaintext = _crypt(encrypted, protect: false);
-    final saved = jsonObject(jsonDecode(utf8.decode(plaintext)));
-    return saved.map((key, value) {
-      if (value is! String) throw const FormatException('本机安全存储记录无法读取');
-      return MapEntry(key, value);
-    });
+    return jsonObject(jsonDecode(utf8.decode(plaintext)));
   }
 }
 

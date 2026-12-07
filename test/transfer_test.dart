@@ -42,6 +42,56 @@ void main() {
     addTearDown(phone.service.close);
   });
 
+  test('读取超时会关闭 TLS 链路，后续读取返回连接错误', () async {
+    final raw = await Socket.connect(
+      phone.endpoint.address,
+      phone.endpoint.port,
+    );
+    final link = await connectLink(raw);
+    addTearDown(link.finish);
+    await expectLater(
+      link.receive({'hello'}, headerTimeout: const Duration(milliseconds: 40)),
+      throwsA(isA<TimeoutException>()),
+    );
+    expect(link.isClosed, isTrue);
+    await expectLater(
+      link.receive({'hello'}),
+      throwsA(
+        isA<TransferException>().having(
+          (error) => error.message,
+          'message',
+          contains('超时'),
+        ),
+      ),
+    );
+  });
+
+  test('入站回调抛出 Error 后服务仍可接收并正常关闭', () async {
+    await phone.service.close();
+    var calls = 0;
+    final failed = Completer<void>();
+    await phone.start(
+      incomingRoute: (_) async {
+        if (++calls == 1) {
+          failed.complete();
+          throw StateError('入站测试回调失败');
+        }
+        return (address: InternetAddress.loopbackIPv4, isCurrent: () => true);
+      },
+    );
+    addTearDown(phone.service.close);
+    final raw = await Socket.connect(
+      phone.endpoint.address,
+      phone.endpoint.port,
+    );
+    addTearDown(raw.destroy);
+    await failed.future.timeout(const Duration(seconds: 2));
+    final job = await windows.send(phone, [SendItem.text('下一条入站连接')]);
+    expect(job.failure, isNull);
+    expect(job.results.single.saved, isTrue);
+    await phone.service.close();
+  });
+
   test('接收端重启后续传仅补齐剩余字节并校验完整文件', () async {
     final checkpoints = Directory(p.join(sandbox.path, 'checkpoints'));
     await phone.service.close();
@@ -113,6 +163,96 @@ void main() {
     expect(job.failure, isNull);
     expect(job.resumeNegotiated, isFalse);
     expect(job.results.single.saved, isTrue);
+  });
+
+  test('续传前缀不匹配会记录明确结果，再次发送可从零开始', () async {
+    final directory = Directory(p.join(sandbox.path, 'checkpoints'));
+    final store = ResumeStore(directory);
+    await phone.service.close();
+    await phone.start(resumeStore: store);
+    addTearDown(phone.service.close);
+
+    final item = SendItem(
+      ItemOffer(ItemKind.file, '前缀.bin', 3, resumeKey: newJobId()),
+      () => Stream.value([1, 2, 3]),
+    );
+    final staged = await store.open(
+      windows.identity.key.fingerprint,
+      item.offer,
+      phone.destination,
+      () => false,
+    );
+    await staged.write(Uint8List.fromList([8, 9]));
+    await staged.preserve();
+
+    final mismatch = await windows.send(phone, [item]);
+    expect(mismatch.failure, isNull);
+    expect(mismatch.results.single.outcome, ItemOutcome.resume);
+    expect(phone.incoming?.received.single.receipt.outcome, ItemOutcome.resume);
+    expect(await directory.list().isEmpty, isTrue);
+    final retried = await windows.send(phone, [item]);
+    expect(retried.results.single.saved, isTrue);
+    expect(retried.resumedBytes, 0);
+    expect(
+      await File(
+        p.join(phone.destination.directory.path, '前缀.bin'),
+      ).readAsBytes(),
+      [1, 2, 3],
+    );
+  });
+
+  test('续传逐项回执超时后断开连接并结束接收等待', () async {
+    await phone.service.close();
+    final release = Completer<void>();
+    final finishing = Completer<void>();
+    final ended = Completer<void>();
+    final discarded = Completer<void>();
+    final destination = _StageHooksDestination(
+      phone.destination,
+      beforeFinish: () {
+        finishing.complete();
+        return release.future;
+      },
+      onDiscard: discarded.complete,
+    );
+    await phone.start(
+      receiveDestination: destination,
+      resumeStore: ResumeStore(Directory(p.join(sandbox.path, 'checkpoints'))),
+    );
+    addTearDown(phone.service.close);
+    phone.onUpdate = (job) {
+      if (job.ended && !ended.isCompleted) ended.complete();
+    };
+    final item = SendItem(
+      ItemOffer(ItemKind.file, '延迟回执.bin', 3, resumeKey: newJobId()),
+      () => Stream.value([1, 2, 3]),
+    );
+    final sending = runZoned(
+      () => windows.send(phone, [item]),
+      zoneSpecification: ZoneSpecification(
+        createTimer: (self, parent, zone, duration, callback) =>
+            parent.createTimer(
+              zone,
+              duration == const Duration(seconds: 60)
+                  ? const Duration(milliseconds: 500)
+                  : duration,
+              callback,
+            ),
+      ),
+    );
+    try {
+      await finishing.future.timeout(const Duration(seconds: 3));
+      final job = await sending.timeout(const Duration(seconds: 3));
+      expect(job.resumeNegotiated, isTrue);
+      expect(job.failure, contains('超时'));
+      await ended.future.timeout(const Duration(seconds: 3));
+      expect(phone.incoming?.failure, '连接中断');
+    } finally {
+      release.complete();
+      if (finishing.isCompleted) {
+        await discarded.future.timeout(const Duration(seconds: 3));
+      }
+    }
   });
 
   test('首次发现核验设备资料，独立配对后发送草稿', () async {
@@ -1822,7 +1962,7 @@ void main() {
         expect(cancelled.failure, cancelByPeer ? '已取消传输' : '对方取消了传输');
         await ended.future.timeout(const Duration(seconds: 2));
         expect(discarded.isCompleted, isFalse);
-        expect(phone.incoming!.failure, cancelByPeer ? '传输已取消' : '本机已取消传输');
+        expect(phone.incoming!.failure, cancelByPeer ? '连接中断' : '本机已取消传输');
         await windows.service.query(cancelled, phone.endpoint);
         expect(cancelled.needsReceipt, isFalse);
         expect(cancelled.retryableItems, [source]);
@@ -2062,7 +2202,7 @@ void main() {
     expect(await destination.partials.directory.list().isEmpty, true);
   });
 
-  test('目录预检超时后可接收纯文本，底层检查结束后恢复收文件', () async {
+  test('目录预检超时后可收纯文本并在首次检查仍挂起时重试文件', () async {
     await phone.service.close();
     final destination = _GatedPreflight(phone.destination);
     await runZoned(
@@ -2082,26 +2222,21 @@ void main() {
           expect(phone.incoming?.failure, contains('接收目录检查超时'));
           expect(phone.approvals, 0);
           expect(opened, 0);
-          final blocked = await windows.send(phone, [file]);
-          expect(blocked.failure, contains('对方接收目录仍在检查'));
-          expect(phone.approvals, 0);
-          expect(opened, 0);
-
           const text = '目录检查仍在等待时可以接收文本';
           final sent = await windows.send(phone, [SendItem.text(text)]);
           expect(sent.failure, isNull);
           expect(sent.results.single.saved, isTrue);
           expect(phone.incoming?.received.single.text, text);
+          final recovered = await windows.send(phone, [file]);
+          expect(recovered.failure, isNull);
+          expect(recovered.results.single.saved, isTrue);
+          expect(opened, 1);
           expect(destination.finished.isCompleted, isFalse);
         } finally {
           destination.release.complete();
           await destination.finished.future;
         }
 
-        final recovered = await windows.send(phone, [file]);
-        expect(recovered.failure, isNull);
-        expect(recovered.results.single.saved, isTrue);
-        expect(opened, 1);
         expect(
           await File(
             p.join(destination.directory.path, '恢复.bin'),
@@ -2123,12 +2258,12 @@ void main() {
     );
   });
 
-  test('切换接收目录后旧预检结束不会解除新目录的预检限制', () async {
+  test('目录最多两次预检在途，旧预检结束后释放对应名额', () async {
     await phone.service.close();
     final old = _GatedPreflight(phone.destination);
     final next = _GatedPreflight(
       ReceivedFiles(
-        Directory(p.join(sandbox.path, 'alternate-receive')),
+        Directory(p.join(old.directory.path, '.')),
         (_) => maxBatchBytes,
         phone.destination.partials,
       ),
@@ -2154,23 +2289,13 @@ void main() {
         expect(second.failure, contains('对方接收目录检查超时'));
         expect(next.started.isCompleted, isTrue);
 
-        selected = ReceivedFiles(
-          Directory(p.join(old.directory.path, '.')),
-          old.availableBytes,
-          old.partials,
-        );
         final returned = await windows.send(phone, [item]);
         expect(returned.failure, contains('对方接收目录仍在检查'));
 
         old.release.complete();
         await old.finished.future;
-        selected = next;
-        final blocked = await windows.send(phone, [item]);
-        expect(blocked.failure, contains('对方接收目录仍在检查'));
         expect(next.finished.isCompleted, isFalse);
 
-        next.release.complete();
-        await next.finished.future;
         final recovered = await windows.send(phone, [item]);
         expect(recovered.failure, isNull);
         expect(recovered.results.single.saved, isTrue);
@@ -2180,7 +2305,7 @@ void main() {
           ).readAsBytes(),
           [7, 11],
         );
-        expect(await old.directory.list().isEmpty, isTrue);
+        expect(next.finished.isCompleted, isFalse);
       },
       zoneSpecification: ZoneSpecification(
         createTimer: (self, parent, zone, duration, callback) =>

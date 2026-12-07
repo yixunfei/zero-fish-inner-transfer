@@ -229,6 +229,7 @@ enum ItemOutcome {
   saved('已接收'),
   source('来源读取失败或文件已变化'),
   integrity('长度或 SHA-256 校验失败'),
+  resume('续传暂存与来源文件不一致，请重新发送该文件'),
   diskFull('接收空间不足'),
   write('无法保存到接收位置'),
   encoding('文本编码无效');
@@ -267,7 +268,10 @@ class ItemReceipt {
     }
     return ItemReceipt(
       index: index,
-      outcome: outcome,
+      outcome:
+          outcome == ItemOutcome.integrity && fields['resumeMismatch'] == true
+          ? ItemOutcome.resume
+          : outcome,
       savedName: name as String?,
       digest: digest as String?,
     );
@@ -282,7 +286,10 @@ class ItemReceipt {
 
   Map<String, Object?> toJson() => {
     'index': index,
-    'outcome': outcome.name,
+    'outcome': outcome == ItemOutcome.resume
+        ? ItemOutcome.integrity.name
+        : outcome.name,
+    if (outcome == ItemOutcome.resume) 'resumeMismatch': true,
     if (savedName != null) 'name': savedName,
     if (digest != null) 'digest': digest,
   };
@@ -305,7 +312,7 @@ class BatchReceipt {
     final fields = jsonObject(value);
     final id = jsonString(fields, 'id');
     final count = fields['count'];
-    final complete = jsonBool(fields, 'complete');
+    jsonBool(fields, 'complete');
     final records = fields['items'];
     final publishing = fields['publishing'];
     if (!jobIdPattern.hasMatch(id) ||
@@ -314,9 +321,7 @@ class BatchReceipt {
         count > maxBatchItems ||
         records is! List<Object?> ||
         records.length > count ||
-        (publishing != null &&
-            (publishing is! bool || complete || records.length == count)) ||
-        (complete && records.length != count)) {
+        (publishing != null && publishing is! bool)) {
       throw const FormatException('无效的任务回执');
     }
     final items = records.map(ItemReceipt.fromJson).toList();
@@ -331,7 +336,7 @@ class BatchReceipt {
       // Earlier records can contain every outcome before the final marker.
       complete: items.length == count,
       items: items,
-      publishing: publishing as bool?,
+      publishing: items.length == count ? null : publishing as bool?,
     );
   }
 

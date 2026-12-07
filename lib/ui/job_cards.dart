@@ -191,7 +191,10 @@ class OutgoingCard extends StatelessWidget {
             if (job.needsReceipt) ...[
               if (job.failure case final String failure) Text(failure),
               if (job.onlyNextUnconfirmed)
-                Text('待确认 · ${job.offers[job.results.length].name}'),
+                Text(switch (job.offers.elementAtOrNull(job.results.length)) {
+                  final offer? => '待确认 · ${offer.name}',
+                  null => '条目待核对',
+                }),
               SelectableText('任务 ${job.id}'),
             ],
             if (job.retriedCount > 0) Text('${job.retriedCount} 项已转入重试任务'),
@@ -523,7 +526,7 @@ class IncomingCard extends StatelessWidget {
         ],
         if (job.publishingLocation case final location? when job.ended)
           _resultTile(
-            job.items[job.received.length].name,
+            job.items.elementAtOrNull(job.received.length)?.name ?? '接收文件',
             Icons.help_outline,
             '保存结果待核对',
             renamed: false,

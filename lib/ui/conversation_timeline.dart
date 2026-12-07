@@ -385,7 +385,10 @@ class _FileMessage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final files = offers.where((offer) => offer.kind == ItemKind.file).toList();
-    final first = files.first;
+    final first = files.firstOrNull;
+    if (first == null) {
+      return InkWell(onTap: action, child: Text(status));
+    }
     final kind = AttachmentKind.fromName(first.name);
     final image = preview;
     final showImage =

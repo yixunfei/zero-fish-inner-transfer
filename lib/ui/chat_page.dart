@@ -347,7 +347,8 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
   }
 
   bool _matchesSearch(String id) {
-    final contact = _model.profile.paired[id]!;
+    final contact = _model.profile.paired[id];
+    if (contact == null) return false;
     return _search.isEmpty ||
         [
           _model.peerName(id),
@@ -392,8 +393,9 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
     String id,
     ({DateTime at, String text})? latest,
   ) {
+    final contact = _model.profile.paired[id];
+    if (contact == null) return const SizedBox.shrink();
     final name = _model.peerName(id);
-    final contact = _model.profile.paired[id]!;
     final unread = _model.chat.unread[id];
     final subtitle = switch (_view) {
       _DirectoryView.chats => latest?.text ?? '开始聊天',

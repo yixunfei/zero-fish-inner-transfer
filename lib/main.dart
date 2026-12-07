@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'app/appearance.dart';
+import 'app/profile.dart' show ProfileRecoveryRequired;
 import 'app/transfer_model.dart';
 import 'core/models.dart';
 import 'ui/chat_page.dart';
@@ -32,9 +33,10 @@ class _ZeroAppState extends State<ZeroApp> {
     _startup = _initialize();
   }
 
-  Future<TransferModel> _initialize() async {
+  Future<TransferModel> _initialize({bool recoverIdentity = false}) async {
     final model = await TransferModel.initialize(
       launchPaths: widget.launchPaths,
+      recoverIdentity: recoverIdentity,
     );
     if (mounted) {
       _model = model;
@@ -42,6 +44,31 @@ class _ZeroAppState extends State<ZeroApp> {
       model.dispose();
     }
     return model;
+  }
+
+  Future<void> _confirmIdentityRecovery(BuildContext context) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('重建设备身份？'),
+        content: const Text('应用会保留原安全存储并创建新身份。之后需要与原设备重新配对。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('重建身份'),
+          ),
+        ],
+      ),
+    );
+    if (mounted && confirmed == true) {
+      setState(() {
+        _startup = _initialize(recoverIdentity: true);
+      });
+    }
   }
 
   @override
@@ -78,17 +105,26 @@ class _ZeroAppState extends State<ZeroApp> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Text(
+                        SelectableText(
                           error is TransferException
                               ? error.message
                               : '无法初始化设备身份或接收服务，请检查数据目录和网络权限',
                         ),
                         const SizedBox(height: 16),
                         FilledButton(
-                          onPressed: () =>
-                              setState(() => _startup = _initialize()),
+                          onPressed: () => setState(() {
+                            _startup = _initialize();
+                          }),
                           child: const Text('重试'),
                         ),
+                        if (error is ProfileRecoveryRequired)
+                          Builder(
+                            builder: (context) => TextButton(
+                              onPressed: () =>
+                                  _confirmIdentityRecovery(context),
+                              child: const Text('重建设备身份'),
+                            ),
+                          ),
                       ],
                     ),
                   ),

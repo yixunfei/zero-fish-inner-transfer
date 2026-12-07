@@ -173,6 +173,40 @@ void main() {
     expect((await journal.find(fingerprint, id))?.toJson(), receipt.toJson());
   });
 
+  test('旧完成标志和发布标志不妨碍读取逐项回执', () {
+    final fields = {
+      'id': newJobId(),
+      'count': 2,
+      'complete': true,
+      'publishing': true,
+      'items': [saved.toJson()],
+    };
+    final incomplete = BatchReceipt.fromJson(fields);
+    expect(incomplete.complete, isFalse);
+    expect(incomplete.publishing, isTrue);
+    final complete = BatchReceipt.fromJson({...fields, 'count': 1});
+    expect(complete.complete, isTrue);
+    expect(complete.publishing, isNull);
+    expect(complete.items.single.savedName, saved.savedName);
+  });
+
+  test('发布收尾可重建被移除的回执', () async {
+    final root = await Directory.systemTemp.createTemp('zero-receipt-settle-');
+    addTearDown(() => root.delete(recursive: true));
+    final journal = ReceiptJournal(root);
+    final receipt = BatchReceipt(
+      id: newJobId(),
+      itemCount: 1,
+      complete: true,
+      items: [saved],
+    );
+    await journal.save(fingerprint, receipt, preserveHistoryOrder: true);
+    expect(
+      (await journal.find(fingerprint, receipt.id))?.items.single.saved,
+      isTrue,
+    );
+  });
+
   test('完整批次的历史可读取，超大记录独立跳过', () async {
     final root = await Directory.systemTemp.createTemp('zero-full-history-');
     addTearDown(() => root.delete(recursive: true));

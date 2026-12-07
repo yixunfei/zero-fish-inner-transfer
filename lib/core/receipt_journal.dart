@@ -67,10 +67,18 @@ class ReceiptJournal {
     }
     final location = _publishingLocation(publishingLocation, receipt, offers);
     final file = _file(fingerprint, receipt.id);
-    final modifiedAt = preserveHistoryOrder ? await file.lastModified() : null;
-    final updated = modifiedAt == null
-        ? _nextHistoryDate()
-        : _historyDate(await _read(file), modifiedAt);
+    DateTime? modifiedAt;
+    DateTime? previousUpdate;
+    if (preserveHistoryOrder) {
+      try {
+        final modified = await file.lastModified();
+        previousUpdate = _historyDate(await _read(file), modified);
+        modifiedAt = modified;
+      } on PathNotFoundException {
+        // A receipt removed before publication settles can be recreated.
+      }
+    }
+    final updated = previousUpdate ?? _nextHistoryDate();
     final record = {
       ...receipt.toJson(),
       'updatedAt': updated.toUtc().toIso8601String(),

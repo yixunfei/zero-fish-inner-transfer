@@ -23,6 +23,7 @@ class TransferHome extends StatefulWidget {
 class _TransferHomeState extends State<TransferHome> {
   final _scroll = ScrollController();
   Approval? _lastApproval;
+  bool _currentRoute = false;
   TransferModel get model => widget.model;
 
   void _openChat(String? peer) {
@@ -39,13 +40,30 @@ class _TransferHomeState extends State<TransferHome> {
     model.addListener(_viewApproval);
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _currentRoute = ModalRoute.isCurrentOf(context) == true;
+    _viewApproval();
+  }
+
   void _viewApproval() {
     final approval = model.approvals.lastOrNull;
-    if (identical(approval, _lastApproval)) return;
-    _lastApproval = approval;
-    if (approval == null || ModalRoute.of(context)?.isCurrent != true) return;
+    if (approval == null) {
+      _lastApproval = null;
+      return;
+    }
+    if (!_currentRoute || identical(approval, _lastApproval)) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _scroll.hasClients && _scroll.offset > 0) {
+      if (!mounted ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          !_scroll.hasClients ||
+          !identical(approval, model.approvals.lastOrNull) ||
+          identical(approval, _lastApproval)) {
+        return;
+      }
+      _lastApproval = approval;
+      if (_scroll.offset > 0) {
         _scroll.animateTo(
           0,
           duration: const Duration(milliseconds: 220),
@@ -620,9 +638,15 @@ class _HotspotPanel extends StatelessWidget {
                   ? '等待 Windows 通过热点连接应用'
                   : '最近连接的设备  ${model.hotspotPeer}',
             ),
-            const Text('在 Windows 的 Wi-Fi 设置选择下方网络。系统显示无互联网时，保持连接。'),
-            Text('网络  ${status.ssid}'),
-            Text('密码  ${status.password}'),
+            if (status.ssid case final ssid? when ssid.isNotEmpty) ...[
+              const Text('在 Windows 的 Wi-Fi 设置选择下方网络。系统显示无互联网时，保持连接。'),
+              Text('网络  $ssid'),
+            ] else
+              const Text('无法读取网络名称，请在手机的系统网络设置中查看。'),
+            if (status.password case final password? when password.isNotEmpty)
+              Text('密码  $password')
+            else
+              const Text('无法读取热点密码，请在手机的系统网络设置中查看。'),
             if (endpoints.isEmpty)
               Text(
                 '加入后可在设备列表传输。手动连接时，在 Windows 运行 ipconfig 查看该 Wi-Fi 的 IPv4 默认网关，并使用端口 ${model.port}。',

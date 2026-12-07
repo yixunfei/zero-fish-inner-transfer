@@ -100,6 +100,7 @@ class ResumeStagedFile implements StagedFile {
   final bool Function() _cancelled;
   final void Function() _release;
   StagedFile? _target;
+  Future<void>? _retirement;
 
   Stream<List<int>> readPrefix() => file.openRead(0, offset);
 
@@ -139,15 +140,14 @@ class ResumeStagedFile implements StagedFile {
   Future<ReceivedFile> publish(String name) async {
     final result = await _target!.publish(name);
     _target = null;
-    await removePartial(file);
-    _release();
+    await discard();
     return result;
   }
 
-  Future<void> preserve() => _retire(keep: true);
+  Future<void> preserve() => _retirement ??= _retire(keep: true);
 
   @override
-  Future<void> discard() => _retire(keep: false);
+  Future<void> discard() => _retirement ??= _retire(keep: false);
 
   Future<void> _retire({required bool keep}) async {
     try {
@@ -156,8 +156,11 @@ class ResumeStagedFile implements StagedFile {
       try {
         await _target?.discard();
       } finally {
-        if (!keep) await removePartial(file);
-        _release();
+        try {
+          if (!keep) await removePartial(file);
+        } finally {
+          _release();
+        }
       }
     }
   }

@@ -476,6 +476,100 @@ void main() {
     }
   }, skip: !Platform.isWindows);
 
+  test('Windows 确认重建身份后保留空存储备份，新身份可重启', () async {
+    final bridge = PlatformBridge();
+    final file = await File('${root.path}/flutter_secure_storage.dat').create();
+    await expectLater(
+      Profile.load(bridge),
+      throwsA(isA<ProfileRecoveryRequired>()),
+    );
+    expect(await file.length(), 0);
+    final recovered = await Profile.load(bridge, recoverIdentity: true);
+    final fingerprint = recovered.identity.key.fingerprint;
+    try {
+      expect(recovered.paired, isEmpty);
+      expect(recovered.recoveryNotice, contains('需要重新配对'));
+      final backup = await root
+          .list()
+          .where((entry) => entry.path.endsWith('.bak'))
+          .single;
+      expect(await (backup as File).length(), 0);
+    } finally {
+      await recovered.close();
+    }
+    final restarted = await Profile.load(bridge);
+    try {
+      expect(restarted.identity.key.fingerprint, fingerprint);
+    } finally {
+      await restarted.close();
+    }
+  }, skip: !Platform.isWindows);
+
+  test('配对记录单行损坏时仍能读取同一身份和有效联系人', () async {
+    final bridge = PlatformBridge();
+    final initial = await Profile.load(bridge);
+    final fingerprint = initial.identity.key.fingerprint;
+    await initial.close();
+    final valid = '2' * 64;
+    await FlutterSecureStorageWindows().write(
+      key: 'paired-devices-v1',
+      value: jsonEncode({
+        valid: {'name': '有效联系人', 'auto': true},
+        '1' * 64: {'name': '损坏联系人', 'auto': 'invalid'},
+      }),
+      options: {'useBackwardCompatibility': 'false'},
+    );
+    final restored = await Profile.load(bridge);
+    try {
+      expect(restored.identity.key.fingerprint, fingerprint);
+      expect(restored.paired.keys, [valid]);
+      expect(restored.paired[valid]?.autoAccept, isTrue);
+      expect(restored.recoveryNotice, contains('1 条损坏'));
+    } finally {
+      await restored.close();
+    }
+  }, skip: !Platform.isWindows);
+
+  test('启动 TCP 后发现服务初始化失败，重试沿用原监听端口', () async {
+    final failure = StateError('测试发现服务启动失败');
+    final realIo = Zone.current;
+    int? listenerPort;
+    await IOOverrides.runZoned(
+      () async {
+        await expectLater(
+          runZoned(
+            TransferModel.initialize,
+            zoneSpecification: ZoneSpecification(
+              createPeriodicTimer: (self, parent, zone, duration, callback) {
+                if (duration == const Duration(seconds: 2)) throw failure;
+                return parent.createPeriodicTimer(zone, duration, callback);
+              },
+            ),
+          ),
+          throwsA(same(failure)),
+        );
+        expect(listenerPort, isNotNull);
+        model = await TransferModel.initialize(listInterfaces: () async => []);
+        expect(model!.port, listenerPort);
+      },
+      serverSocketBind:
+          (address, port, {backlog = 0, v6Only = false, shared = false}) async {
+            // Exercise rebinding without reserving the running app's default port.
+            final listener = await realIo.run(
+              () => ServerSocket.bind(
+                address,
+                port == defaultTransferPort ? listenerPort ?? 0 : port,
+                backlog: backlog,
+                v6Only: v6Only,
+                shared: shared,
+              ),
+            );
+            if (port == defaultTransferPort) listenerPort ??= listener.port;
+            return listener;
+          },
+    );
+  }, skip: !Platform.isWindows);
+
   test('Windows 启动文件先于后续拖放，合并导入并汇总未添加数量', () async {
     final launched = await File(
       '${root.path}/启动时打开的 文件.txt',
